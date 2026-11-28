@@ -781,6 +781,7 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 		if isPaused() {
 			return errRefundWhilePaused
 		}
+		settleRollGas(ps, parsedTx, header.BaseFeePerGas)
 		refundDroppedWithdrawal(ps, chainId)
 		DeletePendingSpend(confirmedNonce)
 		SetConfirmedNonce(confirmedNonce + 1)
@@ -2493,4 +2494,25 @@ func withdrawalContentMismatch(ps *PendingSpend, parsedTx *ParsedTx, psTo [20]by
 		}
 	}
 	return nil
+}
+
+// settleRollGas (EVM-ROLL-GAS-UNSETTLED-1, row 72): a mined roll used to refund
+// the withdrawal's value only and settle no gas, so the prepaid gas was kept
+// whole as spent: refunded to no one when the roll cost less (the common case,
+// the unused part sat in the vault outside Active), and never reconciled when
+// it cost more. A roll is a 0-value transfer from the vault to itself with no
+// calldata, so its gas is exactly ETHTransferGas, at the price the verified
+// header and the signed fee fields give (effectiveGasPrice). It is settled like
+// any mined withdrawal (settleWithdrawalGas: the withdrawer, then the reserve
+// for what it fronted, gets the unused part back; the generation books it). The
+// real cost of the roll stays spent; only gas the vault never burned returns,
+// so it is not the E9 drain (refunding gas the vault DID spend).
+func settleRollGas(ps *PendingSpend, parsedTx *ParsedTx, baseFee uint64) {
+	price := effectiveGasPrice(parsedTx, baseFee)
+	if price != 0 && ps.GasCost != nil && ps.GasCost.Sign() > 0 {
+		userGas, tokenGasFee := spendGasShares(ps)
+		settleWithdrawalGas(&gasSettle{Nonce: ps.Nonce, RefundTo: ps.refundAccount(), Asset: ps.Asset, Vault: ps.VaultAtQueue,
+			GasCost: ps.GasCost, UserGas: userGas, TokenGasFee: tokenGasFee, Price: price}, constants.ETHTransferGas)
+	}
+	clearSpendGasShares(ps.Nonce)
 }
