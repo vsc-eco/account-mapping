@@ -112,3 +112,17 @@ func TheftHalted() bool {
 func ClearTheftHalt() {
 	sdk.StateDeleteObject(constants.TheftHaltKey)
 }
+
+// haltForSubstitutedSpend sets the theft halt for a proven same-nonce
+// substitution (EVM-THEFT-NONCE-SUBSTITUTION-1): a transaction signed by a
+// vault generation at a nonce the bridge authorized, whose content is not what
+// the bridge authorized there. The caller has already verified the inclusion
+// proof against a stored header, the chain id, the nonce and the signer, so
+// the report cannot be forged without the vault key. Like
+// reportUnauthorizedSpend it moves no funds, is permissionless and is not
+// pause-gated; clearing it is the owner's clearTheftHalt.
+func haltForSubstitutedSpend(kind string, nonce uint64, addr [20]byte, block uint64, why string) {
+	sdk.StateSetObject(constants.TheftHaltKey, "1")
+	sdk.Log("security|evm-theft-halt|substituted-" + kind + "|addr=" + crypto.AddressToHex(addr) +
+		"|nonce=" + strconv.FormatUint(nonce, 10) + "|block=" + strconv.FormatUint(block, 10) + "|why=" + why)
+}

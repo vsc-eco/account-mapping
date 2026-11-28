@@ -216,14 +216,16 @@ func TestD3_ERC20WithdrawalMinedAfterARollIsNotRefunded(t *testing.T) {
 	}
 }
 
-// Without a roll, a 0-value self-transfer at the nonce is not a settlement.
+// Without a roll, a 0-value self-transfer at the nonce is not a settlement: the
+// bridge never authorized it, so (row 54) it sets the theft halt and nothing
+// settles or is refunded.
 func TestD3_SelfTransferWithoutARollIsRefused(t *testing.T) {
 	w := newRollWorld(t)
 	defer sdk.ResetStubState()
 	self := BuildETHWithdrawalTx(1, 0, 4_000_000_000, 100_000_000_000, w.vault, big.NewInt(0))
 	err := HandleConfirmSpend(w.mine(150, hex.EncodeToString(self), 1), 1)
-	if err == nil || GetBalance("hive:alice", "eth").Sign() != 0 || GetConfirmedNonce() != 0 {
-		t.Fatalf("self-transfer without a roll: err %v, balance %s, n=%d; want refused", err, GetBalance("hive:alice", "eth"), GetConfirmedNonce())
+	if err != nil || !TheftHalted() || GetBalance("hive:alice", "eth").Sign() != 0 || GetConfirmedNonce() != 0 {
+		t.Fatalf("self-transfer without a roll: err %v, halt %v, balance %s, n=%d; want halted, nothing settled", err, TheftHalted(), GetBalance("hive:alice", "eth"), GetConfirmedNonce())
 	}
 }
 
