@@ -2,6 +2,7 @@ package mapping
 
 import (
 	"strconv"
+	"strings"
 
 	"evm-mapping-contract/contract/constants"
 	ce "evm-mapping-contract/contract/contracterrors"
@@ -93,6 +94,14 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 		return "", ce.NewContractError(ce.ErrIntent, "no unauthorized spend: proven nonce "+
 			strconv.FormatUint(nonce, 10)+" <= authorized "+strconv.FormatUint(auth, 10))
 	}
+	// THEFT-CLEAR-REARM-1: a theft the owner already cleared stays provable for
+	// good (L1 nonces never go back). Only a nonce above the acknowledged level
+	// is new evidence.
+	if acked, ok := theftAckedNonce(p.Gen); ok && nonce <= acked {
+		return "", ce.NewContractError(ce.ErrIntent, "no new unauthorized spend: proven nonce "+
+			strconv.FormatUint(nonce, 10)+" <= the theft the owner acknowledged at "+strconv.FormatUint(acked, 10))
+	}
+	recordTheftEvidence(p.Gen, nonce)
 	sdk.StateSetObject(constants.TheftHaltKey, "1")
 	sdk.Log("security|evm-theft-halt|gen=" + strconv.FormatUint(uint64(p.Gen), 10) + "|addr=" + crypto.AddressToHex(addr) +
 		"|nonce=" + strconv.FormatUint(nonce, 10) + "|authorized=" + strconv.FormatUint(auth, 10) +
@@ -109,8 +118,71 @@ func TheftHalted() bool {
 
 // ClearTheftHalt removes the flag (owner). Cleared by DELETION: the node reads
 // any non-empty value as a halt (consensus_version.go refreshBtcTheftHalt rule).
+// It also acknowledges every piece of evidence reported since the last clear
+// (THEFT-CLEAR-REARM-1), so the next report round cannot set the flag again
+// from the same theft; a further theft (a higher nonce, another substitution)
+// still halts.
 func ClearTheftHalt() {
+	for _, g := range stateList(constants.TheftEvidenceListKey) {
+		if e, ok := stateUint(constants.TheftEvidencePrefix + g); ok {
+			if a, had := stateUint(constants.TheftAckPrefix + g); !had || e > a {
+				sdk.StateSetObject(constants.TheftAckPrefix+g, strconv.FormatUint(e, 10))
+			}
+		}
+		sdk.StateDeleteObject(constants.TheftEvidencePrefix + g)
+	}
+	sdk.StateDeleteObject(constants.TheftEvidenceListKey)
+	for _, id := range stateList(constants.TheftSubListKey) {
+		sdk.StateSetObject(constants.TheftSubPrefix+id, "a")
+	}
+	sdk.StateDeleteObject(constants.TheftSubListKey)
 	sdk.StateDeleteObject(constants.TheftHaltKey)
+}
+
+// theftAckedNonce is the nonce up to which the owner acknowledged generation
+// gen's theft (ok=false: never).
+func theftAckedNonce(gen uint32) (uint64, bool) {
+	return stateUint(constants.TheftAckPrefix + strconv.FormatUint(uint64(gen), 10))
+}
+
+// recordTheftEvidence keeps the highest proven nonce of gen since the last clear.
+func recordTheftEvidence(gen uint32, nonce uint64) {
+	g := strconv.FormatUint(uint64(gen), 10)
+	if cur, ok := stateUint(constants.TheftEvidencePrefix + g); !ok || nonce > cur {
+		sdk.StateSetObject(constants.TheftEvidencePrefix+g, strconv.FormatUint(nonce, 10))
+	}
+	stateListAdd(constants.TheftEvidenceListKey, g)
+}
+
+func stateUint(key string) (uint64, bool) {
+	s := sdk.StateGetObject(key)
+	if s == nil || *s == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(*s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// stateList reads a comma-separated list (empty or missing: none).
+func stateList(key string) []string {
+	s := sdk.StateGetObject(key)
+	if s == nil || *s == "" {
+		return nil
+	}
+	return strings.Split(*s, ",")
+}
+
+func stateListAdd(key, item string) {
+	cur := stateList(key)
+	for _, c := range cur {
+		if c == item {
+			return
+		}
+	}
+	sdk.StateSetObject(key, strings.Join(append(cur, item), ","))
 }
 
 // haltForSubstitutedSpend sets the theft halt for a proven same-nonce
@@ -122,6 +194,14 @@ func ClearTheftHalt() {
 // reportUnauthorizedSpend it moves no funds, is permissionless and is not
 // pause-gated; clearing it is the owner's clearTheftHalt.
 func haltForSubstitutedSpend(kind string, nonce uint64, addr [20]byte, block uint64, why string) {
+	id := kind + constants.DirPathDelimiter + crypto.AddressToHex(addr) + constants.DirPathDelimiter + strconv.FormatUint(nonce, 10)
+	// THEFT-CLEAR-REARM-1: the owner cleared this exact substitution already.
+	if s := sdk.StateGetObject(constants.TheftSubPrefix + id); s != nil && *s == "a" {
+		sdk.Log("security|evm-theft-halt|substituted-" + kind + "|acknowledged|addr=" + crypto.AddressToHex(addr) +
+			"|nonce=" + strconv.FormatUint(nonce, 10) + "|block=" + strconv.FormatUint(block, 10))
+		return
+	}
+	stateListAdd(constants.TheftSubListKey, id)
 	sdk.StateSetObject(constants.TheftHaltKey, "1")
 	sdk.Log("security|evm-theft-halt|substituted-" + kind + "|addr=" + crypto.AddressToHex(addr) +
 		"|nonce=" + strconv.FormatUint(nonce, 10) + "|block=" + strconv.FormatUint(block, 10) + "|why=" + why)
