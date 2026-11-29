@@ -243,9 +243,12 @@ func TestA01_FullMigration(t *testing.T) {
 	// 3. Attacks on the USDC settlement: a tx not of the sweep, the wrong
 	// signer, a status-1 receipt without the Transfer (A36).
 	forged := w.sign(hex.EncodeToString(BuildERC20WithdrawalTxGas(1, 1, sweepTipCap, u.Versions[0].FeeCap, w.usdc, [20]byte{0xee}, wei("500000000"), 0)), 1)
-	if err := HandleConfirmSweep(w.mine(0, 1, forged, 1), 1); err == nil {
-		t.Fatal("a tx paying another address settled the sweep")
+	// Row 54: a gen-0-signed tx at the sweep's nonce paying another address is a
+	// proven substitution: it does not settle the sweep, it sets the theft halt.
+	if err := HandleConfirmSweep(w.mine(0, 1, forged, 1), 1); err != nil || GetSweep(0, 1) == nil || !TheftHalted() {
+		t.Fatalf("a tx paying another address: err %v, sweep open %v, theft halt %v (want nil, open, halted)", err, GetSweep(0, 1) != nil, TheftHalted())
 	}
+	ClearTheftHalt()
 	if err := HandleConfirmSweep(w.mine(0, 1, w.sign(u.Versions[0].Unsigned, 2), 1), 1); err == nil {
 		t.Fatal("a tx signed by another key settled the sweep")
 	}

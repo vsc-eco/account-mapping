@@ -707,7 +707,13 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 		}
 	}
 	if mined == nil {
-		return ce.NewContractError(ce.ErrTransaction, "tx does not match any signed version of the sweep")
+		// EVM-THEFT-NONCE-SUBSTITUTION-1 (row 54): signed by the generation, at
+		// the sweep's authorized nonce, on this chain, in a verified header, yet
+		// none of the versions the bridge signed: a substitute the count-based
+		// gate cannot see. Halt (the call succeeds so the flag persists); the
+		// sweep stays open.
+		haltForSubstitutedSpend("sweep", r.Nonce, from, req.BlockHeight, "tx does not match any signed version of the sweep")
+		return nil
 	}
 
 	rcRaw, err := base64.StdEncoding.DecodeString(req.ReceiptProof)

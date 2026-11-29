@@ -781,6 +781,7 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 		if isPaused() {
 			return errRefundWhilePaused
 		}
+		settleRollGas(ps, parsedTx, header.BaseFeePerGas)
 		refundDroppedWithdrawal(ps, chainId)
 		DeletePendingSpend(confirmedNonce)
 		SetConfirmedNonce(confirmedNonce + 1)
@@ -793,46 +794,17 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	if err != nil {
 		return ce.Prepend(err, "pending spend destination")
 	}
-	if ps.Asset == "eth" {
-		if parsedTx.To != psTo {
-			return ce.NewContractError(ce.ErrTransaction, "tx destination does not match pending spend")
-		}
-		// big.Int/wei: both the L1 tx value and ps.Amount are full wei.
-		txAmountWei := new(big.Int).SetBytes(parsedTx.Value)
-		if txAmountWei.Cmp(ps.Amount) != 0 {
-			return ce.NewContractError(ce.ErrTransaction, "tx amount does not match pending spend")
-		}
-	} else {
-		// ERC-20: tx.to is the token contract, value is 0, calldata is transfer(recipient, amount).
-		tokenAddr, err := crypto.HexToAddress(ps.TokenAddress)
-		if err != nil {
-			return ce.Prepend(err, "pending spend token address")
-		}
-		if parsedTx.To != tokenAddr {
-			return ce.NewContractError(ce.ErrTransaction, "tx token contract does not match pending spend")
-		}
-		if new(big.Int).SetBytes(parsedTx.Value).Sign() != 0 {
-			return ce.NewContractError(ce.ErrTransaction, "erc20 tx must have zero value")
-		}
-		if len(parsedTx.Data) != 68 {
-			return ce.NewContractError(ce.ErrTransaction, "erc20 calldata must be 68 bytes")
-		}
-		if !bytesEqual(parsedTx.Data[0:4], abi.TransferSelector) {
-			return ce.NewContractError(ce.ErrTransaction, "erc20 calldata selector mismatch")
-		}
-		// First 12 bytes of address slot must be zero (left-padded address).
-		for _, b := range parsedTx.Data[4:16] {
-			if b != 0 {
-				return ce.NewContractError(ce.ErrTransaction, "erc20 recipient padding non-zero")
-			}
-		}
-		if !bytesEqual(parsedTx.Data[16:36], psTo[:]) {
-			return ce.NewContractError(ce.ErrTransaction, "erc20 recipient does not match pending spend")
-		}
-		callAmount := new(big.Int).SetBytes(parsedTx.Data[36:68])
-		if callAmount.Cmp(ps.Amount) != 0 {
-			return ce.NewContractError(ce.ErrTransaction, "erc20 amount does not match pending spend")
-		}
+	// EVM-THEFT-NONCE-SUBSTITUTION-1 (row 54): from here the proven tx is
+	// signed by the vault, at this authorized nonce, on this chain, in a
+	// verified header. If its content is not the withdrawal (nor its roll,
+	// handled above), the vault's signers signed a transaction the bridge never
+	// authorized into an authorized nonce slot: a theft the count-based
+	// reportUnauthorizedSpend cannot see (the nonce count matches). It used to
+	// be refused here and left at that. Set the theft halt instead (the call
+	// must succeed for the flag to persist); the spend stays open.
+	if mismatch := withdrawalContentMismatch(ps, parsedTx, psTo); mismatch != nil {
+		haltForSubstitutedSpend("withdrawal", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error())
+		return nil
 	}
 
 	// CONFIRM-RECEIPT-CAP-1: an ETH withdrawal whose receipt cannot be sent
@@ -2474,4 +2446,73 @@ func replaceCooldownKey(ps *PendingSpend, nonce uint64) string {
 			constants.DirPathDelimiter + strconv.FormatUint(nonce, 10)
 	}
 	return constants.ReplaceWithdrawalLastKey + strconv.FormatUint(nonce, 10)
+}
+
+// withdrawalContentMismatch reports why parsedTx is not the pending spend ps
+// (destination, amount, token, calldata), or nil when it is. The checks are the
+// ones confirmSpend always made, moved here unchanged.
+func withdrawalContentMismatch(ps *PendingSpend, parsedTx *ParsedTx, psTo [20]byte) error {
+	if ps.Asset == "eth" {
+		if parsedTx.To != psTo {
+			return ce.NewContractError(ce.ErrTransaction, "tx destination does not match pending spend")
+		}
+		// big.Int/wei: both the L1 tx value and ps.Amount are full wei.
+		txAmountWei := new(big.Int).SetBytes(parsedTx.Value)
+		if txAmountWei.Cmp(ps.Amount) != 0 {
+			return ce.NewContractError(ce.ErrTransaction, "tx amount does not match pending spend")
+		}
+	} else {
+		// ERC-20: tx.to is the token contract, value is 0, calldata is transfer(recipient, amount).
+		tokenAddr, err := crypto.HexToAddress(ps.TokenAddress)
+		if err != nil {
+			return ce.Prepend(err, "pending spend token address")
+		}
+		if parsedTx.To != tokenAddr {
+			return ce.NewContractError(ce.ErrTransaction, "tx token contract does not match pending spend")
+		}
+		if new(big.Int).SetBytes(parsedTx.Value).Sign() != 0 {
+			return ce.NewContractError(ce.ErrTransaction, "erc20 tx must have zero value")
+		}
+		if len(parsedTx.Data) != 68 {
+			return ce.NewContractError(ce.ErrTransaction, "erc20 calldata must be 68 bytes")
+		}
+		if !bytesEqual(parsedTx.Data[0:4], abi.TransferSelector) {
+			return ce.NewContractError(ce.ErrTransaction, "erc20 calldata selector mismatch")
+		}
+		// First 12 bytes of address slot must be zero (left-padded address).
+		for _, b := range parsedTx.Data[4:16] {
+			if b != 0 {
+				return ce.NewContractError(ce.ErrTransaction, "erc20 recipient padding non-zero")
+			}
+		}
+		if !bytesEqual(parsedTx.Data[16:36], psTo[:]) {
+			return ce.NewContractError(ce.ErrTransaction, "erc20 recipient does not match pending spend")
+		}
+		callAmount := new(big.Int).SetBytes(parsedTx.Data[36:68])
+		if callAmount.Cmp(ps.Amount) != 0 {
+			return ce.NewContractError(ce.ErrTransaction, "erc20 amount does not match pending spend")
+		}
+	}
+	return nil
+}
+
+// settleRollGas (EVM-ROLL-GAS-UNSETTLED-1, row 72): a mined roll used to refund
+// the withdrawal's value only and settle no gas, so the prepaid gas was kept
+// whole as spent: refunded to no one when the roll cost less (the common case,
+// the unused part sat in the vault outside Active), and never reconciled when
+// it cost more. A roll is a 0-value transfer from the vault to itself with no
+// calldata, so its gas is exactly ETHTransferGas, at the price the verified
+// header and the signed fee fields give (effectiveGasPrice). It is settled like
+// any mined withdrawal (settleWithdrawalGas: the withdrawer, then the reserve
+// for what it fronted, gets the unused part back; the generation books it). The
+// real cost of the roll stays spent; only gas the vault never burned returns,
+// so it is not the E9 drain (refunding gas the vault DID spend).
+func settleRollGas(ps *PendingSpend, parsedTx *ParsedTx, baseFee uint64) {
+	price := effectiveGasPrice(parsedTx, baseFee)
+	if price != 0 && ps.GasCost != nil && ps.GasCost.Sign() > 0 {
+		userGas, tokenGasFee := spendGasShares(ps)
+		settleWithdrawalGas(&gasSettle{Nonce: ps.Nonce, RefundTo: ps.refundAccount(), Asset: ps.Asset, Vault: ps.VaultAtQueue,
+			GasCost: ps.GasCost, UserGas: userGas, TokenGasFee: tokenGasFee, Price: price}, constants.ETHTransferGas)
+	}
+	clearSpendGasShares(ps.Nonce)
 }

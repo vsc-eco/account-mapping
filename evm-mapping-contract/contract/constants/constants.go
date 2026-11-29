@@ -443,6 +443,20 @@ const DefaultMaxWithdrawPerBlockTokens = 100_000 // whole tokens, times 10^decim
 // keysigns; cleared only by deletion (clearTheftHalt).
 const TheftHaltKey = "th"
 
+// THEFT-CLEAR-REARM-1 (18al): the evidence a theft report proved, so the
+// owner's clearTheftHalt can acknowledge it and the same evidence cannot set
+// the flag again. TheftEvidencePrefix+<gen> = the highest proven nonce of an
+// accepted count-based report since the last clear; TheftEvidenceListKey lists
+// those generations (comma-separated). On clear each becomes
+// TheftAckPrefix+<gen> (a report must prove a nonce above it). Substitution
+// reports (row 54) are keyed <kind>-<address>-<nonce>: listed in
+// TheftSubListKey when they halt, TheftSubPrefix+<id> = "a" once acknowledged.
+const TheftEvidencePrefix = "the" + DirPathDelimiter
+const TheftEvidenceListKey = "thel"
+const TheftAckPrefix = "tha" + DirPathDelimiter
+const TheftSubPrefix = "ths" + DirPathDelimiter
+const TheftSubListKey = "thsl"
+
 // C2 custody proof (the THORChain solvency check for the EVM bridge's ETH):
 //   - SolvencyHaltKey: set (to the proof's block height) when the proven ETH of
 //     every fund-holding generation, at one stored header, is more than

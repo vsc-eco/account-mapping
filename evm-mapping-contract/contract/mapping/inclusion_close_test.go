@@ -320,11 +320,16 @@ func TestRCAP1_OnlyTheWithdrawalItselfCloses(t *testing.T) {
 			req.ReceiptProof = ""
 			before := sdk.TestStateCopy()
 			err := HandleConfirmSpend(req, 1)
-			if err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Fatalf("want %q, got %v", c.want, err)
+			// Row 54: a vault transaction at the withdrawal's nonce with another
+			// amount or destination is a proven substitution: it closes nothing
+			// and its only effect is the theft halt.
+			if err != nil || !TheftHalted() {
+				t.Fatalf("%s: err %v, theft halt %v (want nil, halted)", c.want, err, TheftHalted())
 			}
-			if d := stateDiff(before, sdk.TestStateCopy()); len(d) != 0 {
-				t.Fatalf("a refused confirm changed state:\n%s", strings.Join(d, "\n"))
+			for _, line := range stateDiff(before, sdk.TestStateCopy()) {
+				if !strings.Contains(line, constants.TheftHaltKey) {
+					t.Fatalf("a substitution report changed more than the theft halt: %s", line)
+				}
 			}
 		})
 	}
