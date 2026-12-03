@@ -501,6 +501,7 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 		userCost.Set(q.Amount)
 	}
 	ps.UnsignedTxHex = hex.EncodeToString(unsigned)
+	noteSigned(&ps, unsigned, true)
 	sdk.TssSignKey(ActiveKeyName(), ComputeSighash(unsigned))
 	StorePendingSpend(ps)
 	logged := ps

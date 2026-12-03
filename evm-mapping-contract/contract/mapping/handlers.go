@@ -778,6 +778,12 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	// withdrawal itself is never a 0-value transfer to the vault (an ETH one
 	// carries its amount, an ERC-20 one goes to the token).
 	if ps.Rolled && parsedTx.To == snapshottedVault && new(big.Int).SetBytes(parsedTx.Value).Sign() == 0 {
+		// EVM-THEFT-FEE-SUBSTITUTION-BLIND-1: the roll too must stay within the
+		// gas terms the bridge signed; a copy that burns more is a theft.
+		if mismatch := gasSubstitution(ps, parsedTx); mismatch != nil {
+			haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error())
+			return nil
+		}
 		if isPaused() {
 			return errRefundWhilePaused
 		}
@@ -2001,6 +2007,7 @@ func HandleReplaceWithdrawal(vaultAddress [20]byte, chainId uint64) error {
 	sdk.StateSetObject(cooldownKey, strconv.FormatUint(rwEnv.BlockHeight, 10))
 	// Update pending spend with new signed TX
 	ps.UnsignedTxHex = hex.EncodeToString(unsigned)
+	noteSigned(ps, unsigned, false)
 	StorePendingSpend(*ps)
 	return nil
 }
@@ -2333,6 +2340,7 @@ func HandleRollWithdrawal(nonce uint64, vaultAddress [20]byte, chainId uint64) e
 	sdk.StateSetObject(cooldownKey, strconv.FormatUint(env.BlockHeight, 10))
 	ps.Rolled = true
 	ps.UnsignedTxHex = hex.EncodeToString(unsigned)
+	noteSigned(ps, unsigned, false)
 	StorePendingSpend(*ps)
 	sdk.Log("withdrawal_lifecycle " + `{"action":"rollWithdrawal","nonce":` + strconv.FormatUint(confirmedNonce, 10) +
 		`,"from":"` + ps.From + `","caller":"` + env.Caller.String() + `"}`)
@@ -2493,6 +2501,20 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		if !strings.EqualFold(senderHex, expectedVault) {
 			return nil, errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
 		}
+		// EVM-THEFT-FEE-SUBSTITUTION-BLIND-1: the reverted tx at the nonce must be
+		// this withdrawal (or, rolled, its 0-value roll) within the gas terms the
+		// bridge signed. Anything else is not a drop of this spend: it is left
+		// for confirmSpend, which sets the theft halt (the drop path used to
+		// accept any vault-signed reverted tx at the nonce).
+		psTo, _ := crypto.HexToAddress(ps.To)
+		vaultAddr, _ := crypto.HexToAddress(ps.VaultAtQueue)
+		if ps.Rolled && parsed.To == vaultAddr && new(big.Int).SetBytes(parsed.Value).Sign() == 0 {
+			if m := gasSubstitution(ps, parsed); m != nil {
+				return nil, errors.New("proven tx is not a roll the bridge signed: " + m.Error())
+			}
+		} else if m := withdrawalContentMismatch(ps, parsed, psTo); m != nil {
+			return nil, errors.New("proven tx is not this withdrawal: " + m.Error())
+		}
 		cumulative, _ := receiptCumulativeGas(receiptBytes)
 		return &dropGas{cumulative: cumulative, price: effectiveGasPrice(parsed, header.BaseFeePerGas),
 			block: proof.BlockHeight, txIndex: proof.TxIndex}, nil
@@ -2613,6 +2635,9 @@ func replaceCooldownKey(ps *PendingSpend, nonce uint64) string {
 // (destination, amount, token, calldata), or nil when it is. The checks are the
 // ones confirmSpend always made, moved here unchanged.
 func withdrawalContentMismatch(ps *PendingSpend, parsedTx *ParsedTx, psTo [20]byte) error {
+	if err := gasSubstitution(ps, parsedTx); err != nil {
+		return err
+	}
 	if ps.Asset == "eth" {
 		if parsedTx.To != psTo {
 			return ce.NewContractError(ce.ErrTransaction, "tx destination does not match pending spend")
