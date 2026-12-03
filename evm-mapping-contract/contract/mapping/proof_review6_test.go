@@ -149,7 +149,7 @@ func TestReview6Followup_RouteDepositETHHonorsInstructions(t *testing.T) {
 	t.Run("eth_dispatches_swap", func(t *testing.T) {
 		// swap_to + asset_out now reaches the DEX dispatch on the ETH path and
 		// returns "" (routeDeposit credited the funds into the swap).
-		dest, _ := routeDeposit(sender, []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=1"}, "eth", big.NewInt(100), chainId)
+		dest, _ := routeDeposit(sender, []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=1", "destination_chain=MAGI"}, "eth", big.NewInt(100), chainId)
 		if dest != "" {
 			t.Fatalf("ETH swap must dispatch and return \"\"; got %q", dest)
 		}

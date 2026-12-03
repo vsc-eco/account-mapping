@@ -19,8 +19,8 @@ func TestA8_SwapForwardsTheDepositorsMinAmountOut(t *testing.T) {
 		instr []string
 		want  string
 	}{
-		{[]string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=900"}, `"min_amount_out":"900"`},
-		{[]string{"min_amount_out=12345678901234567890", "swap_to=hive:bob", "asset_out=hbd"}, `"min_amount_out":"12345678901234567890"`},
+		{[]string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=900", "destination_chain=MAGI"}, `"min_amount_out":"900"`},
+		{[]string{"min_amount_out=12345678901234567890", "swap_to=hive:bob", "asset_out=hbd", "destination_chain=MAGI"}, `"min_amount_out":"12345678901234567890"`},
 		{[]string{"swap_to=hive:bob", "asset_out=hbd"}, ""},
 	} {
 		swap := c.want != ""

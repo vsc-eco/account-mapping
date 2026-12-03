@@ -132,10 +132,8 @@ func transferPaysAContractDeposit(logs []ParsedLog, j int, vault [20]byte) bool 
 // proof against the stored header's receipts root, leaf = the receipt) must
 // hold, at LogIndex, a Deposit log from the vault's MagiDeposit. It is credited
 // in full like a plain deposit (DEPOSIT-FREE-1); a token must be registered and its
-// paying Transfer is marked observed too. The recipient field is read as routing
-// instructions (contractDepositInstructions) and routed by routeDeposit, the
-// same path a native deposit's calldata takes, so an ERC-20 deposit can swap.
-// An invalid recipient is credited to the sender's account (as deposit_to, A5).
+// paying Transfer is marked observed too. An invalid recipient is credited to
+// the sender's account (as deposit_to, A5).
 //
 // A01: each fund-holding generation has its own MagiDeposit; the deposit is
 // credited at the generation whose MagiDeposit emitted the log and booked to it.
@@ -186,83 +184,68 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	if targets.ownAddress(d.sender) {
 		return errOwnTransfer
 	}
-	instructions := contractDepositInstructions(d.recipient)
+	// EXPLICIT-1 (owner 12-02, THORChain router model): a recipient that is a
+	// Magi account is an explicit credit, as before. Any other recipient is read
+	// as the depositor's instructions, with the same keys as ETH calldata (short
+	// forms included, so a swap fits the contract's 128 bytes), like the memo of
+	// THORChain's depositWithExpiry. A swap then runs in THIS call (routeDeposit
+	// hands the funds to the router): never credited to anyone's balance first,
+	// never deposit-then-swap. With nothing usable the deposit is owed home and
+	// the bot's keeper sends it back on Ethereum; it is never credited to the
+	// sender's own Magi account.
+	explicit := validIdentity(d.recipient)
+	var instructions []string
+	if !explicit {
+		instructions = parseCalldataInstructions([]byte(d.recipient))
+	}
+	asset := constants.NativeAsset
+	paired := -1
 	if d.token == ([20]byte{}) {
 		if err := checkMinDeposit(constants.NativeAsset, d.amount, constants.MinETHDeposit); err != nil {
 			return err
 		}
-		credited := d.amount // DEPOSIT-FREE-1: credited in full, no tax or proving fee
-		// MAP-CEI-1: claim the observed slot BEFORE routeDeposit, which can
-		// reach the DEX router. Nothing below this line may return an error.
-		MarkObserved(req.BlockHeight, txHash, uint16(req.LogIndex))
-		dest, held := routeDeposit(d.sender, instructions, constants.NativeAsset, credited, chainId)
+	} else {
+		info := getTokenInfo(chainId, d.token)
+		if info == nil {
+			return ErrInvalidToken
+		}
+		if err := checkMinDeposit(info.Symbol, d.amount, info.MinDeposit()); err != nil {
+			return err
+		}
+		paired = pairedTransfer(logs, int(req.LogIndex), d, vault)
+		if paired < 0 {
+			return ce.NewContractError(ce.ErrInput, "the deposit's token transfer to the vault is not in the receipt")
+		}
+		if IsObserved(req.BlockHeight, txHash, uint16(paired)) {
+			return ErrAlreadyObserved
+		}
+		asset = info.Symbol
+	}
+	// MAP-CEI-1: lock both slots before routeDeposit can call the router, so a
+	// contract on the router's path that maps this deposit again finds it
+	// processed. Nothing below returns an error; an abort reverts the slots.
+	if paired >= 0 {
+		MarkObserved(req.BlockHeight, txHash, uint16(paired))
+	}
+	MarkObserved(req.BlockHeight, txHash, uint16(req.LogIndex))
+
+	credited := d.amount // DEPOSIT-FREE-1: credited in full, no tax or proving fee
+	if explicit {
+		IncBalance(d.recipient, asset, credited)
+		logDepositCredit(d.recipient, d.sender, credited, asset, req.BlockHeight, uint64(req.TxIndex))
+	} else {
+		dest, held := routeDeposit(d.sender, instructions, asset, credited, chainId)
 		if dest != "" {
 			if held {
-				IncBalance(constants.OwedHomeHoldAccount, constants.NativeAsset, credited)
+				// Owed home and already held by routeDeposit; never a credit.
+				logDepositRefund(dest, d.sender, credited, asset, req.BlockHeight, uint64(req.TxIndex), refundReason(instructions))
 			} else {
-				IncBalance(dest, constants.NativeAsset, credited)
+				IncBalance(dest, asset, credited)
+				logDepositCredit(dest, d.sender, credited, asset, req.BlockHeight, uint64(req.TxIndex))
 			}
-			logDepositCredit(dest, d.sender, credited, constants.NativeAsset, req.BlockHeight, uint64(req.TxIndex))
 		}
-		TrackDeposit(constants.NativeAsset, d.amount, new(big.Int))
-		targets.book(constants.NativeAsset, d.amount)
-		return nil
 	}
-	info := getTokenInfo(chainId, d.token)
-	if info == nil {
-		return ErrInvalidToken
-	}
-	if err := checkMinDeposit(info.Symbol, d.amount, info.MinDeposit()); err != nil {
-		return err
-	}
-	j := pairedTransfer(logs, int(req.LogIndex), d, vault)
-	if j < 0 {
-		return ce.NewContractError(ce.ErrInput, "the deposit's token transfer to the vault is not in the receipt")
-	}
-	if IsObserved(req.BlockHeight, txHash, uint16(j)) {
-		return ErrAlreadyObserved
-	}
-	credited := d.amount // DEPOSIT-FREE-1: credited in full
-	// MAP-CEI-1: both slots, the paying Transfer's included, before the router
-	// call. Nothing below this line may return an error.
-	MarkObserved(req.BlockHeight, txHash, uint16(j))
-	MarkObserved(req.BlockHeight, txHash, uint16(req.LogIndex))
-	dest, held := routeDeposit(d.sender, instructions, info.Symbol, credited, chainId)
-	if dest != "" {
-		if held {
-			IncBalance(constants.OwedHomeHoldAccount, info.Symbol, credited)
-		} else {
-			IncBalance(dest, info.Symbol, credited)
-		}
-		logDepositCredit(dest, d.sender, credited, info.Symbol, req.BlockHeight, uint64(req.TxIndex))
-	}
-	TrackDeposit(info.Symbol, d.amount, new(big.Int))
-	targets.book(info.Symbol, d.amount)
+	TrackDeposit(asset, d.amount, new(big.Int))
+	targets.book(asset, d.amount)
 	return nil
-}
-
-// contractDepositInstructions reads a MagiDeposit recipient string as routing
-// instructions, so a depositor who pays through the deposit contract can ask
-// for the same things a plain native deposit asks for in its calldata.
-//
-// RP-7 is preserved exactly: a recipient that IS already a bare Magi identity
-// keeps its old meaning, as `deposit_to=<identity>`, which routeDeposit honours
-// as an explicit destination (so it is not marked refundable, as before).
-//
-// Anything else is read with the same grammar as the native-ETH calldata
-// channel (parseCalldataInstructions: `&`-joined `key=value`). That is what
-// lets an ERC-20 deposit swap. The depositor themselves called
-// MagiDeposit.deposit/depositToken with this string and signed that
-// transaction, so it carries intent of exactly the same class as calldata on a
-// native deposit -- unlike the relayer-supplied params.Instructions that were
-// removed in a9fa547, which no depositor ever signed.
-//
-// A recipient that is neither a bare identity nor a usable instruction list
-// routes nothing, and routeDeposit falls back to the depositor's own DID: the
-// pre-existing A5 behaviour.
-func contractDepositInstructions(recipient string) []string {
-	if validIdentity(recipient) {
-		return []string{"deposit_to=" + recipient}
-	}
-	return parseCalldataInstructions([]byte(recipient))
 }

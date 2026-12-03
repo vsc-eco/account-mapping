@@ -60,6 +60,8 @@ func TestPROOFFEE_ContractDepositsPayNoFee(t *testing.T) {
 	}
 }
 
+// EXPLICIT-1: a plain token transfer is owed home in full; the deposit itself
+// still pays no fee (the refund pays its proving fee when it is sent).
 func TestPROOFFEE_ERC20DepositPaysNoFee(t *testing.T) {
 	w := newRP7World(t)
 	SetProofFee("USDC", big.NewInt(100_000))
@@ -67,8 +69,9 @@ func TestPROOFFEE_ERC20DepositPaysNoFee(t *testing.T) {
 	if err := mapERC20B64(n, nodes, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 || feeBalance("USDC").Sign() != 0 {
-		t.Fatalf("sender %s, fee account %s; want 3000000 and nothing", got, feeBalance("USDC"))
+	did := crypto.AddressToDID(rp7User)
+	if got := getOwedHome(did, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 || feeBalance("USDC").Sign() != 0 || GetBalance(did, "USDC").Sign() != 0 {
+		t.Fatalf("owed %s, fee account %s, sender balance %s; want 3000000, nothing, nothing", got, feeBalance("USDC"), GetBalance(did, "USDC"))
 	}
 }
 

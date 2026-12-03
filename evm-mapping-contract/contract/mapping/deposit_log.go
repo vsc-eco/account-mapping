@@ -36,6 +36,33 @@ func logDepositCredit(to string, from [20]byte, amount *big.Int, asset string, l
 		"|ti=" + strconv.FormatUint(txIndex, 10))
 }
 
+// EXPLICIT-1 (owner 12-02): a deposit with no usable instruction is credited to
+// nobody; it is held and owed home to the address that sent it, and the bot's
+// keeper sends it back on Ethereum. It gets its own line, the map line's fields
+// plus why, so a wallet lists it as a refund, never as a credit:
+//
+//	maprefund|t=<sender's did:pkh, owed to>|f=<0x sender>|a=<amount>|as=<asset>|bn=<L1 block>|ti=<tx index>|r=<reason>
+//
+// reason: noinstr (no instruction at all) or instr (instructions the bridge
+// could not carry out: an unusable destination, an incomplete swap, a
+// destination chain a swap from Ethereum cannot settle on, or a swap the router
+// refused, which also has its own "swapfail|" line saying why).
+func logDepositRefund(owedTo string, from [20]byte, amount *big.Int, asset string, l1Block, txIndex uint64, reason string) {
+	owedTo = logField(crypto.CanonicalIdentity(owedTo))
+	sdk.Log("maprefund|t=" + owedTo + "|f=" + crypto.AddressToHex(from) + "|a=" + amount.String() +
+		"|as=" + strings.ToLower(asset) + "|bn=" + strconv.FormatUint(l1Block, 10) +
+		"|ti=" + strconv.FormatUint(txIndex, 10) + "|r=" + logField(reason))
+}
+
+// refundReason names why a deposit with these instructions was owed home: none
+// at all, or ones that could not be carried out.
+func refundReason(instructions []string) string {
+	if len(instructions) == 0 {
+		return "noinstr"
+	}
+	return "instr"
+}
+
 // logField keeps one value inside its field of a "|"-delimited log line.
 func logField(v string) string {
 	return strings.Map(func(r rune) rune {
