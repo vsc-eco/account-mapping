@@ -660,6 +660,7 @@ func logUnmap(ps PendingSpend, debited *big.Int, gasFromUser bool) {
 // operator's books-vs-L1 alarm. Before, this gas was booked nowhere and
 // the 1% deposit tax surplus hid the drift.
 func chargeResignGas(ps *PendingSpend, gasUnits, feeCap uint64) {
+	noteSignedFee(ps, gasUnits, feeCap, false) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
 	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(gasUnits), new(big.Int).SetUint64(feeCap))
 	prepaid := new(big.Int)
 	if ps.GasCost != nil {
@@ -2007,7 +2008,6 @@ func HandleReplaceWithdrawal(vaultAddress [20]byte, chainId uint64) error {
 	sdk.StateSetObject(cooldownKey, strconv.FormatUint(rwEnv.BlockHeight, 10))
 	// Update pending spend with new signed TX
 	ps.UnsignedTxHex = hex.EncodeToString(unsigned)
-	noteSigned(ps, unsigned, false)
 	StorePendingSpend(*ps)
 	return nil
 }
@@ -2340,7 +2340,6 @@ func HandleRollWithdrawal(nonce uint64, vaultAddress [20]byte, chainId uint64) e
 	sdk.StateSetObject(cooldownKey, strconv.FormatUint(env.BlockHeight, 10))
 	ps.Rolled = true
 	ps.UnsignedTxHex = hex.EncodeToString(unsigned)
-	noteSigned(ps, unsigned, false)
 	StorePendingSpend(*ps)
 	sdk.Log("withdrawal_lifecycle " + `{"action":"rollWithdrawal","nonce":` + strconv.FormatUint(confirmedNonce, 10) +
 		`,"from":"` + ps.From + `","caller":"` + env.Caller.String() + `"}`)

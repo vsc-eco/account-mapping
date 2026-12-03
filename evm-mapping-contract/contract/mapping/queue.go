@@ -425,7 +425,8 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 			userCost.Add(q.Amount, feeWei)
 		}
 		unsigned = BuildETHWithdrawalTxGas(chainId, nonce, gasTipCap, gasFeeCap, toAddr, l1Value, gas)
-		ps.Amount = l1Value // the L1 tx value: returns to the vault on revert
+		noteSignedFee(&ps, gas, gasFeeCap, true) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
+		ps.Amount = l1Value                      // the L1 tx value: returns to the vault on revert
 		ps.ReturnMin = scaleReturnMin(q, l1Value)
 		ps.GasCost = feeWei // prepaid by the caller
 		if q.Payout {
@@ -490,6 +491,7 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 			sdk.Log("tokengasfee|a=" + q.Asset + "|v=" + gasFee.String() + "|gas=" + userGas.String())
 		}
 		unsigned = BuildERC20WithdrawalTxGas(chainId, nonce, gasTipCap, gasFeeCap, tokenAddr, toAddr, send, q.GasLimit)
+		noteSignedFee(&ps, TokenGasLimit(q.GasLimit), gasFeeCap, true) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
 		ps.Amount = send
 		ps.ReturnMin = scaleReturnMin(q, send)
 		ps.GasCost = gasCost
@@ -501,7 +503,6 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 		userCost.Set(q.Amount)
 	}
 	ps.UnsignedTxHex = hex.EncodeToString(unsigned)
-	noteSigned(&ps, unsigned, true)
 	sdk.TssSignKey(ActiveKeyName(), ComputeSighash(unsigned))
 	StorePendingSpend(ps)
 	logged := ps

@@ -4,7 +4,7 @@ package mapping
 // to/value/data, so a vault-signed copy of a withdrawal with a huge tip (or a
 // type-4 authorization list) burned vault ETH as gas and was accepted with no
 // halt. A mined tx at the nonce must now stay within the gas terms of the
-// versions the bridge signed (SignedMaxFee / SignedMaxGas). A mismatch sets the
+// versions the bridge signed (SignedMaxGas / SignedMaxFeeCap). A mismatch sets the
 // theft halt, so every legitimately signed version must pass: the traps below.
 
 import (
@@ -22,8 +22,7 @@ import (
 func tracked(t *testing.T) *PendingSpend {
 	t.Helper()
 	ps := GetPendingSpend(0)
-	u, _ := hex.DecodeString(ps.UnsignedTxHex)
-	noteSigned(ps, u, true)
+	noteSignedFee(ps, gsLimit, gsFeeCap, true) // the world's withdrawal, as the queue signs it
 	StorePendingSpend(*ps)
 	return ps
 }
@@ -63,7 +62,7 @@ func TestFeeSubstitution_OriginalMinesAfterACheaperReplacement(t *testing.T) {
 	original := ps.UnsignedTxHex
 	cheaper := BuildETHWithdrawalTxGas(1, 0, 4_000_000_000, gsFeeCap/2, feeSubTo(t), big.NewInt(1e18), gsLimit)
 	ps.UnsignedTxHex = hex.EncodeToString(cheaper)
-	noteSigned(ps, cheaper, false)
+	noteSignedFee(ps, gsLimit, gsFeeCap/2, false)
 	StorePendingSpend(*ps)
 	_ = HandleConfirmSpend(w.mine(150, original, 1), 1)
 	if TheftHalted() {
@@ -79,7 +78,7 @@ func TestFeeSubstitution_DearerVersionSignedWhileTheReserveWasShort(t *testing.T
 	ps := tracked(t)
 	dearer := BuildETHWithdrawalTxGas(1, 0, 4_000_000_000, gsFeeCap*3, feeSubTo(t), big.NewInt(1e18), gsLimit)
 	ps.UnsignedTxHex = hex.EncodeToString(dearer)
-	noteSigned(ps, dearer, false) // GasCost deliberately left as it was
+	noteSignedFee(ps, gsLimit, gsFeeCap*3, false) // GasCost deliberately left as it was
 	StorePendingSpend(*ps)
 	_ = HandleConfirmSpend(w.mine(150, ps.UnsignedTxHex, 1), 1)
 	if TheftHalted() {
@@ -95,9 +94,8 @@ func TestFeeSubstitution_PreUpdateSpendStaysUnchecked(t *testing.T) {
 	w := newGasWorld(t, constants.NativeAsset)
 	ps := GetPendingSpend(0) // not tracked: signed before the update
 	original := ps.UnsignedTxHex
-	roll := BuildETHWithdrawalTxGas(1, 0, 4_000_000_000, gsFeeCap/4, feeSubTo(t), big.NewInt(1e18), 21_000)
-	noteSigned(ps, roll, false)
-	if ps.SignedMaxFee != nil {
+	noteSignedFee(ps, 21_000, gsFeeCap/4, false)
+	if ps.SignedMaxGas != 0 {
 		t.Fatal("a re-sign started tracking a spend whose original version is unknown")
 	}
 	StorePendingSpend(*ps)
@@ -108,13 +106,19 @@ func TestFeeSubstitution_PreUpdateSpendStaysUnchecked(t *testing.T) {
 }
 
 func TestFeeSubstitution_ParserSeesTypeGasAndLists(t *testing.T) {
-	signedLike := BuildETHWithdrawalTxGas(1, 0, gsTip, gsFeeCap, feeSubTo(t), big.NewInt(1e18), gsLimit)
-	g, err := parseUnsignedGas(signedLike)
-	if err != nil || g.gas != gsLimit || g.feeCap != gsFeeCap {
-		t.Fatalf("unsigned gas %+v err %v", g, err)
+	unsigned := BuildETHWithdrawalTxGas(1, 0, gsTip, gsFeeCap, feeSubTo(t), big.NewInt(1e18), gsLimit)
+	one := make([]byte, 32)
+	one[31] = 1
+	signedLike, err := AttachSignature(unsigned, 0, one, one) // the parser reads fields, not the signature
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseTransaction(signedLike)
+	if err != nil || parsed.Type != 2 || parsed.Gas != gsLimit || parsed.GasFeeCap != gsFeeCap || parsed.ExtraLists {
+		t.Fatalf("parsed %+v err %v", parsed, err)
 	}
 	ps := &PendingSpend{}
-	noteSigned(ps, signedLike, true)
+	noteSignedFee(ps, gsLimit, gsFeeCap, true)
 	tx := &ParsedTx{Type: 2, Gas: gsLimit, GasFeeCap: gsFeeCap}
 	if err := gasSubstitution(ps, tx); err != nil {
 		t.Fatalf("the bridge's own version refused: %v", err)
