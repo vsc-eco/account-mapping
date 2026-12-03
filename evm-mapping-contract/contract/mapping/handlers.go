@@ -2100,9 +2100,13 @@ func HandleClearNonce(chainId uint64, proof L1ProofOfDrop) error {
 	// L1-proof-of-drop gate: clearNonce previously had no proof anchor at
 	// all. Verify the proof binds the cleared nonce to a reverted-receipt
 	// or block-inclusion-without-tx event on L1.
-	if err := verifyL1ProofOfDrop(&proof, ps, chainId); err != nil {
+	dg, err := verifyL1ProofOfDrop(&proof, ps, chainId)
+	if err != nil {
 		return ce.WrapContractError(ce.ErrTransaction, err, "L1ProofOfDrop verify failed")
 	}
+	// EVM-DROP-GAS-UNSETTLED-1: read before DeletePendingSpend clears them.
+	settled := *ps
+	userGas, tokenGasFee := spendGasShares(ps)
 
 	// A24: no 0-value self-transfer is signed here. The proof (a reverted
 	// receipt, the only type accepted) shows the nonce already spent on L1, so
@@ -2120,6 +2124,7 @@ func HandleClearNonce(chainId uint64, proof L1ProofOfDrop) error {
 	// those nonces. The head's nonce was consumed on L1 (the proof shows its tx
 	// mined and reverted), so only the confirmed nonce moves.
 	DeletePendingSpend(confirmedNonce)
+	settleDroppedGas(&settled, userGas, tokenGasFee, dg)
 	sdk.Log(
 		"withdrawal_lifecycle " + `{"action":"clearNonce","nonce":` + strconv.FormatUint(
 			confirmedNonce,
@@ -2181,9 +2186,13 @@ func HandleExpireWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64) e
 	if proof.Type == "" {
 		return errors.New("expireWithdrawal: L1-proof-of-drop is mandatory (proves the L1 tx did not execute)")
 	}
-	if err := verifyL1ProofOfDrop(&proof, ps, chainId); err != nil {
+	dg, err := verifyL1ProofOfDrop(&proof, ps, chainId)
+	if err != nil {
 		return errors.New("L1ProofOfDrop verify failed: " + err.Error())
 	}
+	// EVM-DROP-GAS-UNSETTLED-1: read before DeletePendingSpend clears them.
+	settled := *ps
+	userGas, tokenGasFee := spendGasShares(ps)
 
 	// N-01: the proof is a reverted receipt, so this is the reverted refund,
 	// revert fee included, as confirmSpend would give.
@@ -2192,6 +2201,7 @@ func HandleExpireWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64) e
 	NonceAdvance(ps, 1)
 	// RP-11: no pending-nonce reset (see HandleClearNonce).
 	DeletePendingSpend(nonce)
+	settleDroppedGas(&settled, userGas, tokenGasFee, dg)
 	sdk.Log(
 		"withdrawal_lifecycle " + `{"action":"expireWithdrawal","nonce":` + strconv.FormatUint(
 			nonce,
@@ -2231,9 +2241,13 @@ func HandleCancelMyWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64)
 	if proof.Type == "" {
 		return errors.New("cancelMyWithdrawal: proof MANDATORY")
 	}
-	if err := verifyL1ProofOfDrop(&proof, ps, chainId); err != nil {
+	dg, err := verifyL1ProofOfDrop(&proof, ps, chainId)
+	if err != nil {
 		return errors.New("L1ProofOfDrop verify failed: " + err.Error())
 	}
+	// EVM-DROP-GAS-UNSETTLED-1: read before DeletePendingSpend clears them.
+	settled := *ps
+	userGas, tokenGasFee := spendGasShares(ps)
 	// A24: no self-transfer is signed (see HandleClearNonce): the proven nonce
 	// is already spent on L1.
 	//
@@ -2244,6 +2258,7 @@ func HandleCancelMyWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64)
 	NonceAdvance(ps, 1)
 	// RP-11: no pending-nonce reset (see HandleClearNonce).
 	DeletePendingSpend(nonce)
+	settleDroppedGas(&settled, userGas, tokenGasFee, dg)
 	sdk.Log(
 		"withdrawal_lifecycle " + `{"action":"cancelMyWithdrawal","nonce":` + strconv.FormatUint(
 			nonce,
@@ -2374,16 +2389,24 @@ func HandleClearTestnetState() error {
 // vault-binding then unconditionally rejects; re-enabling requires a sound
 // redefinition + team review (LOCKED D-E-4). Both: blocklist.GetHeader forces
 // block to be ZK-anchored; proof.TxNonce == ps.Nonce.
-func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64) error {
+// dropGas is what a reverted-receipt drop proof shows about the gas the
+// withdrawal burned (EVM-DROP-GAS-UNSETTLED-1): the proven receipt's
+// cumulative gas and the tx's effective price at its block, so the drop paths
+// settle it as confirmSpend does.
+type dropGas struct {
+	cumulative, price, block, txIndex uint64
+}
+
+func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64) (*dropGas, error) {
 	if proof == nil || ps == nil {
-		return errors.New("nil proof or pending spend")
+		return nil, errors.New("nil proof or pending spend")
 	}
 	if proof.TxNonce != ps.Nonce {
-		return errors.New("proof tx_nonce does not match pending spend nonce")
+		return nil, errors.New("proof tx_nonce does not match pending spend nonce")
 	}
 	header := blocklist.GetHeader(proof.BlockHeight)
 	if header == nil {
-		return errors.New("proof block not anchored")
+		return nil, errors.New("proof block not anchored")
 	}
 	switch proof.Type {
 	case L1ProofTypeRevertedReceipt:
@@ -2400,7 +2423,7 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		// EVM-T1: base64 proofs; the receipt and the tx are the proven leaves.
 		proofBytes, err := base64.StdEncoding.DecodeString(proof.ReceiptProof)
 		if err != nil {
-			return errors.New("receipt_proof is not base64")
+			return nil, errors.New("receipt_proof is not base64")
 		}
 		receiptBytes, err := mpt.VerifyProof(
 			header.ReceiptsRoot,
@@ -2408,7 +2431,7 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 			splitProofNodes(proofBytes),
 		)
 		if err != nil {
-			return errors.New("receipt proof verification failed")
+			return nil, errors.New("receipt proof verification failed")
 		}
 		// Parse status: receipt RLP first field after type-byte strip is status.
 		data := receiptBytes
@@ -2417,10 +2440,10 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		}
 		items, err := rlp.DecodeList(data)
 		if err != nil || len(items) < 1 {
-			return errors.New("malformed receipt")
+			return nil, errors.New("malformed receipt")
 		}
 		if items[0].AsUint64() != 0 {
-			return errors.New("receipt status != 0 — tx not reverted")
+			return nil, errors.New("receipt status != 0 — tx not reverted")
 		}
 		// review6 H10: bind the proven receipt to the L1 tx via the
 		// transactions trie at the SAME TxIndex. The raw tx carries the
@@ -2428,21 +2451,21 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		// proof.TxNonce is decoupled from the proven L1 slot.
 		txProofBytes, err := base64.StdEncoding.DecodeString(proof.TxProof)
 		if err != nil || len(txProofBytes) == 0 {
-			return errors.New("Type A requires tx_proof (base64) for nonce binding")
+			return nil, errors.New("Type A requires tx_proof (base64) for nonce binding")
 		}
 		txBytes, err := mpt.VerifyProof(header.TransactionsRoot, mpt.RLPEncodeKey(proof.TxIndex), splitProofNodes(txProofBytes))
 		if err != nil {
-			return errors.New("tx proof verification failed")
+			return nil, errors.New("tx proof verification failed")
 		}
 		parsed, err := parseTransaction(txBytes)
 		if err != nil {
-			return errors.New("failed to parse proven tx: " + err.Error())
+			return nil, errors.New("failed to parse proven tx: " + err.Error())
 		}
 		if chainId != 0 && parsed.ChainId != chainId {
-			return errors.New("proof tx chain id mismatch")
+			return nil, errors.New("proof tx chain id mismatch")
 		}
 		if parsed.Nonce != proof.TxNonce {
-			return errors.New("proven tx nonce does not match proof.tx_nonce — bind failed")
+			return nil, errors.New("proven tx nonce does not match proof.tx_nonce — bind failed")
 		}
 		// Verify the proven tx originated from the snapshotted vault. Without
 		// this, an attacker could prove a reverted receipt + a tx from any
@@ -2464,21 +2487,23 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		sPadded := padTo32(parsed.S)
 		sender, err := crypto.EcrecoverStrict(sighash, recoveryV, rPadded, sPadded)
 		if err != nil {
-			return errors.New("ecrecover on proven tx failed: " + err.Error())
+			return nil, errors.New("ecrecover on proven tx failed: " + err.Error())
 		}
 		senderHex := "0x" + hex.EncodeToString(sender[:])
 		if !strings.EqualFold(senderHex, expectedVault) {
-			return errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
+			return nil, errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
 		}
-		return nil
+		cumulative, _ := receiptCumulativeGas(receiptBytes)
+		return &dropGas{cumulative: cumulative, price: effectiveGasPrice(parsed, header.BaseFeePerGas),
+			block: proof.BlockHeight, txIndex: proof.TxIndex}, nil
 	case L1ProofTypeBlockInclusion:
 		txBytes, err := hex.DecodeString(proof.TxAtIndexHex)
 		if err != nil {
-			return errors.New("invalid tx_at_index_hex")
+			return nil, errors.New("invalid tx_at_index_hex")
 		}
 		proofBytes, err := hex.DecodeString(proof.TxProofHex)
 		if err != nil {
-			return errors.New("invalid tx_proof_hex")
+			return nil, errors.New("invalid tx_proof_hex")
 		}
 		proven, err := mpt.VerifyProof(
 			header.TransactionsRoot,
@@ -2486,20 +2511,20 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 			splitProofNodes(proofBytes),
 		)
 		if err != nil {
-			return errors.New("tx proof verification failed")
+			return nil, errors.New("tx proof verification failed")
 		}
 		if !bytesEqual(proven, txBytes) {
-			return errors.New("tx does not match proof")
+			return nil, errors.New("tx does not match proof")
 		}
 		parsed, err := parseTransaction(txBytes)
 		if err != nil {
-			return errors.New("failed to parse proven tx: " + err.Error())
+			return nil, errors.New("failed to parse proven tx: " + err.Error())
 		}
 		if chainId != 0 && parsed.ChainId != chainId {
-			return errors.New("proof tx chain id mismatch")
+			return nil, errors.New("proof tx chain id mismatch")
 		}
 		if parsed.Nonce <= proof.TxNonce {
-			return errors.New("proof tx nonce does not exceed cleared nonce — vault has not advanced")
+			return nil, errors.New("proof tx nonce does not exceed cleared nonce — vault has not advanced")
 		}
 		// round3 H-SM1 (HIGH, double-spend): Type B previously returned nil here
 		// with NO vault-sender binding — the sibling gap H10 closed on Type A.
@@ -2519,11 +2544,11 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		sPadded := padTo32(parsed.S)
 		sender, err := crypto.EcrecoverStrict(sighash, recoveryV, rPadded, sPadded)
 		if err != nil {
-			return errors.New("ecrecover on proven tx failed: " + err.Error())
+			return nil, errors.New("ecrecover on proven tx failed: " + err.Error())
 		}
 		senderHex := "0x" + hex.EncodeToString(sender[:])
 		if !strings.EqualFold(senderHex, expectedVault) {
-			return errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
+			return nil, errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
 		}
 		// round3 H-SM2 (HIGH, double-spend, LOCKED-DESIGN D-E-4): even with the
 		// H-SM1 vault binding above, Type B's PREMISE is unsound. EVM nonces are
@@ -2546,9 +2571,9 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		// (reverted-receipt at nonce N, vault-bound) + the expiry window still
 		// provide drop-recovery. The H-SM1 binding above is retained (runs first,
 		// no dead code) so a future sound redefinition starts already hardened.
-		return errors.New("Type-B (block_inclusion_without_tx) drop-proof is disabled pending team review (H-SM2: a higher-nonce tx does not prove the tx at the cleared nonce was dropped rather than paid out — double-spend). Use Type-A (reverted_receipt) or the expiry window.")
+		return nil, errors.New("Type-B (block_inclusion_without_tx) drop-proof is disabled pending team review (H-SM2: a higher-nonce tx does not prove the tx at the cleared nonce was dropped rather than paid out — double-spend). Use Type-A (reverted_receipt) or the expiry window.")
 	default:
-		return errors.New("unknown L1ProofOfDrop type: " + proof.Type)
+		return nil, errors.New("unknown L1ProofOfDrop type: " + proof.Type)
 	}
 }
 
@@ -2651,4 +2676,18 @@ func settleRollGas(ps *PendingSpend, parsedTx *ParsedTx, baseFee uint64) {
 			GasCost: ps.GasCost, UserGas: userGas, TokenGasFee: tokenGasFee, Price: price}, constants.ETHTransferGas)
 	}
 	clearSpendGasShares(ps.Nonce)
+}
+
+// settleDroppedGas settles a reverted withdrawal's real gas when a drop path
+// (cancelMyWithdrawal, expireWithdrawal, clearNonce) closes it, exactly as
+// confirmSpend's reverted branch does (EVM-FEE-1): the withdrawer gets back the
+// unused part of what they prepaid, the reserve what it fronted. Before, the
+// drop paths deleted the gas shares unsettled, so up to ~0.01 ETH per
+// withdrawal stayed with nobody (EVM-DROP-GAS-UNSETTLED-1; the README promises
+// the same refund as confirmSpend).
+func settleDroppedGas(settled *PendingSpend, userGas, tokenGasFee *big.Int, dg *dropGas) {
+	if dg == nil {
+		return
+	}
+	finishWithdrawalGas(settled, userGas, tokenGasFee, dg.cumulative, dg.price, dg.block, dg.txIndex)
 }

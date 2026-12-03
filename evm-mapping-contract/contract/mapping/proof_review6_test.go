@@ -240,7 +240,7 @@ func TestReview6_H10_EarlyGuards(t *testing.T) {
 			Type:    L1ProofTypeRevertedReceipt,
 			TxNonce: 999, // != ps.Nonce
 		}
-		err := verifyL1ProofOfDrop(&p, ps, chainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, chainId)
 		if err == nil || !strings.Contains(err.Error(), "tx_nonce does not match pending spend nonce") {
 			t.Fatalf("e1: expected ps.Nonce mismatch reject, got %v", err)
 		}
@@ -265,7 +265,7 @@ func TestReview6_H10_EarlyGuards(t *testing.T) {
 			BlockHeight: 100,
 			TxNonce:     ps.Nonce,
 		}
-		err := verifyL1ProofOfDrop(&p, ps, chainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, chainId)
 		if err == nil || !strings.Contains(err.Error(), "unknown L1ProofOfDrop type") {
 			t.Fatalf("e2: expected unknown-type reject, got %v", err)
 		}
@@ -279,7 +279,7 @@ func TestReview6_H10_EarlyGuards(t *testing.T) {
 			BlockHeight: 100,
 			TxNonce:     ps.Nonce,
 		}
-		err := verifyL1ProofOfDrop(&p, ps, chainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, chainId)
 		if err == nil || !strings.Contains(err.Error(), "proof block not anchored") {
 			t.Fatalf("e3: expected proof block not anchored, got %v", err)
 		}
@@ -357,7 +357,7 @@ func TestReview6_H10_TypeADeepGuards(t *testing.T) {
 	t.Run("g1_tx_proof_empty", func(t *testing.T) {
 		p := baseProof
 		// TxProof deliberately blank → H10 guard #1.
-		err := verifyL1ProofOfDrop(&p, ps, chainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, chainId)
 		if err == nil || !strings.Contains(err.Error(), "Type A requires tx_proof") {
 			t.Fatalf("H10 g1: expected tx_proof guard, got %v", err)
 		}
@@ -369,7 +369,7 @@ func TestReview6_H10_TypeADeepGuards(t *testing.T) {
 		// TransactionsRoot. Should bottom out at H10's
 		// "tx proof verification failed".
 		p.TxProof = base64.StdEncoding.EncodeToString([]byte{0xc0, 0xc0})
-		err := verifyL1ProofOfDrop(&p, ps, chainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, chainId)
 		if err == nil || !strings.Contains(err.Error(), "tx proof verification failed") {
 			t.Fatalf("H10 g3: expected tx proof verification failed, got %v", err)
 		}
@@ -436,7 +436,7 @@ func TestReview6_H10_TypeADeepNonceChainSender(t *testing.T) {
 			ReceiptProof: receiptProof,
 			TxProof:      base64.StdEncoding.EncodeToString(concatBytes(txNodes)),
 		}
-		err := verifyL1ProofOfDrop(&p, ps, contractChainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, contractChainId)
 		if err == nil || !strings.Contains(err.Error(), "proof tx chain id mismatch") {
 			t.Fatalf("H10 g4: expected chain id mismatch, got %v", err)
 		}
@@ -469,7 +469,7 @@ func TestReview6_H10_TypeADeepNonceChainSender(t *testing.T) {
 			ReceiptProof: receiptProof,
 			TxProof:      base64.StdEncoding.EncodeToString(concatBytes(txNodes)),
 		}
-		err := verifyL1ProofOfDrop(&p, ps, contractChainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, contractChainId)
 		if err == nil || !strings.Contains(err.Error(), "proven tx nonce does not match") {
 			t.Fatalf("H10 g5: expected proven nonce mismatch, got %v", err)
 		}
@@ -502,7 +502,7 @@ func TestReview6_H10_TypeADeepNonceChainSender(t *testing.T) {
 			ReceiptProof: receiptProof,
 			TxProof:      base64.StdEncoding.EncodeToString(concatBytes(txNodes)),
 		}
-		err := verifyL1ProofOfDrop(&p, ps, contractChainId)
+		_, err := verifyL1ProofOfDrop(&p, ps, contractChainId)
 		if err == nil || !strings.Contains(err.Error(), "proven tx sender does not match vault-at-queue") {
 			t.Fatalf("H10 g6: expected sender mismatch, got %v (knownAddr=%s)", err, knownAddrHex)
 		}
