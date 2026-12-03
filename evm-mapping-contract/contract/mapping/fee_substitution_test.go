@@ -173,3 +173,31 @@ func TestFeeSubstitution_DropPathsRefuseForeignContent(t *testing.T) {
 		}
 	}
 }
+
+// The migration sweep: a mined tx matches a signed version only within that
+// version's gas terms; a huge-tip copy of a version's to/value/data matches
+// none, so HandleConfirmSweep sets the theft halt (its no-match branch). A
+// record without the fields (0) is checked on content only. The A01 scenario
+// (a01_migration_test.go) keeps confirming faithfully mined versions,
+// re-driven ones included.
+func TestFeeSubstitution_SweepGasWithinItsVersion(t *testing.T) {
+	const gas, feeCap = 250_000, uint64(40_000_000_000)
+	ok := &ParsedTx{Type: 2, Gas: gas, GasFeeCap: feeCap}
+	if !sweepGasWithin(ok, gas, feeCap) {
+		t.Fatal("the signed version itself did not match")
+	}
+	for name, bad := range map[string]*ParsedTx{
+		"huge tip / fee cap": {Type: 2, Gas: gas, GasFeeCap: feeCap * 1000},
+		"more gas":           {Type: 2, Gas: gas + 1, GasFeeCap: feeCap},
+		"legacy":             {Type: 0, Gas: gas, GasFeeCap: feeCap},
+		"type-4 (7702)":      {Type: 4, Gas: gas, GasFeeCap: feeCap},
+		"access list":        {Type: 2, Gas: gas, GasFeeCap: feeCap, ExtraLists: true},
+	} {
+		if sweepGasWithin(bad, gas, feeCap) {
+			t.Errorf("%s matched a signed sweep version", name)
+		}
+	}
+	if !sweepGasWithin(&ParsedTx{Type: 2, Gas: 1 << 40, GasFeeCap: 1 << 50}, 0, 0) {
+		t.Fatal("a record without gas fields must be checked on content only, as before")
+	}
+}
