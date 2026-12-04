@@ -1,0 +1,324 @@
+package mapping
+
+import (
+	"math/big"
+	"strings"
+	"testing"
+
+	"evm-mapping-contract/contract/constants"
+	"evm-mapping-contract/contract/crypto"
+	"evm-mapping-contract/sdk"
+)
+
+// USDCSWAP-1: a deposit through MagiDeposit carries routing instructions in its
+// recipient field, so an ERC-20 (USDC) deposit can swap on arrival — the thing
+// a native-ETH deposit has had since review6 through its calldata.
+//
+// Why this is the depositor's intent and not a relayer's: the string is a
+// parameter of MagiDeposit.deposit/depositToken, inside the depositor's own
+// signed L1 transaction, and it reaches Magi inside the Deposit log of a
+// receipt proven against the stored header. That is the same binding the
+// native path relies on (signed calldata), and strictly stronger than the
+// relayer-supplied params.Instructions removed in a9fa547, which no depositor
+// ever signed.
+
+// routerWatch points the contract at a stub router and records what it is sent.
+func routerWatch(t *testing.T) *[]string {
+	t.Helper()
+	sdk.StateSetObject(constants.RouterContractIdKey, "vsc1router")
+	sent := &[]string{}
+	sdk.StubSetContractCallResponder(func(contractId, method, payload string) *string {
+		*sent = append(*sent, payload)
+		ok := `{"ok":true,"result":"{}"}`
+		return &ok
+	})
+	return sent
+}
+
+func TestUSDCSWAP1_TokenDepositSwapsThroughTheRouter(t *testing.T) {
+	w := newRP7World(t)
+	sent := routerWatch(t)
+	dc := DepositContractAddress(rp7Vault)
+	n, _, nodes := w.mine(1,
+		transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), "swap_to=hive:bob&asset_out=hbd&min_amount_out=1&destination_chain=MAGI"))
+	if err := mapContract(n, nodes, 1); err != nil {
+		t.Fatalf("contract map: %v", err)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("router called %d times, want once: %v", len(*sent), *sent)
+	}
+	for _, want := range []string{`"asset_in":"USDC"`, `"amount_in":"3000000"`, `"asset_out":"hbd"`,
+		`"recipient":"hive:bob"`, `"min_amount_out":"1"`, `"destination_chain":"MAGI"`} {
+		if !strings.Contains((*sent)[0], want) {
+			t.Errorf("router payload %s\n\tmissing %s", (*sent)[0], want)
+		}
+	}
+	// The funds went into the swap, not onto a ledger balance.
+	if got := GetBalance("hive:bob", "USDC"); got.Sign() != 0 {
+		t.Errorf("hive:bob was credited %s USDC as well as swapped", got)
+	}
+	if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Sign() != 0 {
+		t.Errorf("the depositor was credited %s USDC as well as swapped", got)
+	}
+	// Supply is still booked exactly once, by the deposit.
+	if s := GetSupply("USDC"); s.Active.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Errorf("supply %+v, want 3000000 active", s)
+	}
+	if err := mapContract(n, nodes, 1); err == nil || !strings.Contains(err.Error(), "already processed") {
+		t.Fatalf("mapped twice: %v", err)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("the repeat map reached the router again: %v", *sent)
+	}
+}
+
+func TestUSDCSWAP1_ETHThroughMagiDepositSwapsToo(t *testing.T) {
+	w := newRP7World(t)
+	sent := routerWatch(t)
+	n, _, nodes := w.mine(1, depositLog(DepositContractAddress(rp7Vault), rp7User, [20]byte{},
+		big.NewInt(1e18), "swap_to=hive:bob&asset_out=hbd&min_amount_out=1"))
+	if err := mapContract(n, nodes, 0); err != nil {
+		t.Fatalf("contract map: %v", err)
+	}
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], `"asset_in":"eth"`) ||
+		!strings.Contains((*sent)[0], `"amount_in":"1000000000000000000"`) {
+		t.Fatalf("router payloads %v, want one eth swap of the whole deposit", *sent)
+	}
+	if got := GetBalance("hive:bob", "eth"); got.Sign() != 0 {
+		t.Errorf("hive:bob was credited %s wei as well as swapped", got)
+	}
+}
+
+// RP-7 regression: a recipient that is a bare identity keeps its old meaning.
+func TestUSDCSWAP1_BareIdentityRecipientIsStillADepositTo(t *testing.T) {
+	for _, tc := range []struct{ name, recipient, asset string }{
+		{"a hive account", "hive:bob", "USDC"},
+		{"a DID", crypto.AddressToDID([20]byte{0: 0xb0, 19: 0x0b}), "USDC"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRP7World(t)
+			sent := routerWatch(t)
+			dc := DepositContractAddress(rp7Vault)
+			n, _, nodes := w.mine(1,
+				transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+				depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), tc.recipient))
+			if err := mapContract(n, nodes, 1); err != nil {
+				t.Fatalf("contract map: %v", err)
+			}
+			if got := GetBalance(tc.recipient, tc.asset); got.Cmp(big.NewInt(3_000_000)) != 0 {
+				t.Fatalf("%s has %s %s, want 3000000", tc.recipient, got, tc.asset)
+			}
+			if len(*sent) != 0 {
+				t.Fatalf("a bare recipient reached the router: %v", *sent)
+			}
+			// An explicit destination is not refundable (deposit_to semantics).
+			if r := getRefundable(tc.recipient, tc.asset); r != nil && r.Sign() != 0 {
+				t.Fatalf("%s was marked refundable %s; a named recipient is explicit", tc.recipient, r)
+			}
+		})
+	}
+}
+
+// A5 preserved: a recipient that asks for nothing usable credits the
+// depositor's own DID, and is refundable because nothing explicit was asked
+// for. A recipient that DOES ask for a swap it cannot run is owed home instead
+// (see TestUSDCSWAP1_AnUnrunnableSwapIsOwedHome) -- it is not silently kept.
+func TestUSDCSWAP1_UnusableRecipientCreditsTheDepositor(t *testing.T) {
+	for _, recipient := range []string{"not an address", "bob-hive:mallory",
+		"deposit_to=not an address", "asset_out=hbd&min_amount_out=1", "x=1"} {
+		w := newRP7World(t)
+		sent := routerWatch(t)
+		dc := DepositContractAddress(rp7Vault)
+		n, _, nodes := w.mine(1,
+			transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+			depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), recipient))
+		if err := mapContract(n, nodes, 1); err != nil {
+			t.Fatalf("%q: contract map: %v", recipient, err)
+		}
+		did := crypto.AddressToDID(rp7User)
+		if got := GetBalance(did, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+			t.Errorf("%q: the depositor has %s USDC, want the whole 3000000", recipient, got)
+		}
+		if len(*sent) != 0 {
+			t.Errorf("%q: reached the router: %v", recipient, *sent)
+		}
+		if r := getRefundable(did, "USDC"); r == nil || r.Cmp(big.NewInt(3_000_000)) != 0 {
+			t.Errorf("%q: refundable %v, want the whole 3000000 (nothing explicit was asked for)", recipient, r)
+		}
+	}
+}
+
+// A swap_to= that cannot run is held and owed home, never quietly credited:
+// the depositor asked for a payout somewhere and did not get it.
+func TestUSDCSWAP1_AnUnrunnableSwapIsOwedHome(t *testing.T) {
+	for _, recipient := range []string{
+		"swap_to=hive:bob",                  // no asset_out, no floor
+		"swap_to=hive:bob&asset_out=hbd",    // no floor (RP-8)
+		"swap_to=hive:bob&min_amount_out=1", // no asset_out
+	} {
+		w := newRP7World(t)
+		sent := routerWatch(t)
+		dc := DepositContractAddress(rp7Vault)
+		n, _, nodes := w.mine(1,
+			transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+			depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), recipient))
+		if err := mapContract(n, nodes, 1); err != nil {
+			t.Fatalf("%q: contract map: %v", recipient, err)
+		}
+		if len(*sent) != 0 {
+			t.Errorf("%q: reached the router: %v", recipient, *sent)
+		}
+		if got := GetBalance(constants.OwedHomeHoldAccount, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+			t.Errorf("%q: owed-home holds %s USDC, want 3000000", recipient, got)
+		}
+		if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Sign() != 0 {
+			t.Errorf("%q: the depositor was credited %s USDC as well as held", recipient, got)
+		}
+	}
+}
+
+// RP-8 on this path: swap instructions without a floor are not swapped. The
+// deposit is owed home instead of credited, as on the native path.
+func TestUSDCSWAP1_SwapWithoutAFloorIsOwedHomeNotSwapped(t *testing.T) {
+	w := newRP7World(t)
+	sent := routerWatch(t)
+	dc := DepositContractAddress(rp7Vault)
+	n, _, nodes := w.mine(1,
+		transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), "swap_to=hive:bob&asset_out=hbd"))
+	if err := mapContract(n, nodes, 1); err != nil {
+		t.Fatalf("contract map: %v", err)
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("a floorless swap reached the router: %v", *sent)
+	}
+	if got := GetBalance(constants.OwedHomeHoldAccount, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Fatalf("the owed-home account holds %s USDC, want 3000000", got)
+	}
+	if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Sign() != 0 {
+		t.Fatalf("the depositor was credited %s USDC as well as held", got)
+	}
+}
+
+// MAP-CEI-1 on this path: both observed slots are claimed before the router is
+// called, so a contract the router reaches that calls map again with the same
+// deposit finds it processed and cannot credit or book it twice.
+func TestUSDCSWAP1_ARouterReenteringMapCannotCreditTheTokenDepositTwice(t *testing.T) {
+	w := newRP7World(t)
+	dc := DepositContractAddress(rp7Vault)
+	n, receipt, nodes := w.mine(1,
+		transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), "swap_to=hive:bob&asset_out=hbd&min_amount_out=1"))
+
+	sdk.StateSetObject(constants.RouterContractIdKey, "vsc1router")
+	calls := 0
+	var viaContract, viaERC20 error
+	sdk.StubSetContractCallResponder(func(contractId, method, payload string) *string {
+		calls++
+		if calls == 1 {
+			viaContract = mapContract(n, nodes, 1)
+			viaERC20 = mapERC20(n, receipt, nodes, 0)
+		}
+		ok := `{"ok":true,"result":"{}"}`
+		return &ok
+	})
+	if err := mapContract(n, nodes, 1); err != nil {
+		t.Fatalf("the deposit itself: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("the router was called %d times", calls)
+	}
+	if viaContract == nil || !strings.Contains(viaContract.Error(), "already processed") {
+		t.Errorf("re-entrant contract map: %v, want refused as already processed", viaContract)
+	}
+	if viaERC20 == nil || !strings.Contains(viaERC20.Error(), "already processed") {
+		t.Errorf("re-entrant erc20 map of the paying Transfer: %v, want refused as already processed", viaERC20)
+	}
+	if s := GetSupply("USDC"); s.Active.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Errorf("supply %+v, want 3000000 active booked once", s)
+	}
+}
+
+// deposit_to= through the instruction grammar reaches the same place a bare
+// recipient does, and can be combined with a swap.
+func TestUSDCSWAP1_DepositToInTheGrammarRedirects(t *testing.T) {
+	w := newRP7World(t)
+	sent := routerWatch(t)
+	dc := DepositContractAddress(rp7Vault)
+	n, _, nodes := w.mine(1,
+		transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), "deposit_to=hive:bob"))
+	if err := mapContract(n, nodes, 1); err != nil {
+		t.Fatalf("contract map: %v", err)
+	}
+	if got := GetBalance("hive:bob", "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Fatalf("hive:bob has %s USDC, want 3000000", got)
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("reached the router: %v", *sent)
+	}
+}
+
+// MED-66: the instruction cap applies to a recipient string too, so a long
+// recipient cannot make the map do unbounded work.
+func TestUSDCSWAP1_TooManyInstructionsRouteNothing(t *testing.T) {
+	w := newRP7World(t)
+	sent := routerWatch(t)
+	dc := DepositContractAddress(rp7Vault)
+	parts := []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=1"}
+	for len(parts) <= constants.MaxDepositInstructions {
+		parts = append(parts, "x=1") // short, so the string still fits the recipient cap
+	}
+	if joined := strings.Join(parts, "&"); len(joined) > constants.MaxDepositRecipientLen {
+		t.Fatalf("the over-cap case needs %d bytes, past MagiDeposit's %d-byte recipient bound, so it could not be sent at all",
+			len(joined), constants.MaxDepositRecipientLen)
+	}
+	n, _, nodes := w.mine(1,
+		transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), strings.Join(parts, "&")))
+	if err := mapContract(n, nodes, 1); err != nil {
+		t.Fatalf("contract map: %v", err)
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("an over-cap recipient reached the router: %v", *sent)
+	}
+	if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Fatalf("the depositor has %s USDC, want the whole 3000000 back", got)
+	}
+}
+
+// The recipient field is bounded at 128 bytes by MagiDeposit itself
+// (MaxDepositRecipientLen mirrors the Solidity bound), and a zero-length one is
+// refused at parse. That bound is the instruction budget, and it is why an
+// Ethereum payout has to name its address in the bare 0x form: spelled as a
+// full did:pkh:eip155:1: DID the same instruction needs 135 bytes and cannot be
+// sent. normalizeAddressInstruction is what makes the 0x form safe to accept.
+func TestUSDCSWAP1_TheRecipientBoundIsTheInstructionBudget(t *testing.T) {
+	const (
+		hivePayout = "swap_to=hive:bob&asset_out=hbd&min_amount_out=1&destination_chain=HIVE"
+		magiPayout = "swap_to=hive:alice&asset_out=hbd&min_amount_out=1000000&destination_chain=MAGI"
+		ethBare    = "swap_to=0x742d35Cc6634C0532925a3b844Bc454e4438f44e&asset_out=eth&min_amount_out=1000000000000000&destination_chain=ETH"
+		ethAsDID   = "swap_to=did:pkh:eip155:1:0x742d35Cc6634C0532925a3b844Bc454e4438f44e&asset_out=eth&min_amount_out=1000000000000000&destination_chain=ETH"
+	)
+	for _, tc := range []struct {
+		name, instr string
+		fits        bool
+	}{
+		{"a Hive payout", hivePayout, true},
+		{"a Magi payout", magiPayout, true},
+		{"an Ethereum payout naming the bare address", ethBare, true},
+		{"an Ethereum payout spelling it as a DID", ethAsDID, false},
+	} {
+		if got := len(tc.instr) <= constants.MaxDepositRecipientLen; got != tc.fits {
+			t.Errorf("%s is %d bytes; fits the %d-byte bound = %v, want %v",
+				tc.name, len(tc.instr), constants.MaxDepositRecipientLen, got, tc.fits)
+		}
+	}
+	// A zero-length recipient never reaches routing.
+	w := newRP7World(t)
+	n, _, nodes := w.mine(1, depositLog(DepositContractAddress(rp7Vault), rp7User, [20]byte{}, big.NewInt(1e18), ""))
+	if err := mapContract(n, nodes, 0); err == nil || !strings.Contains(err.Error(), "not a Deposit log") {
+		t.Fatalf("an empty recipient: %v, want refused at parse", err)
+	}
+}
