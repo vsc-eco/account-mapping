@@ -1093,8 +1093,9 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 		// on L1 minutes before the map lands, so without a floor anyone could
 		// move the pool first and the swap ran at whatever price was left.
 		if len(instr) > 15 && instr[:15] == "min_amount_out=" {
-			v := instr[15:]
-			minAmountOut = &v
+			if v, ok := slippageFloor(instr[15:]); ok {
+				minAmountOut = &v
+			}
 		}
 	}
 
@@ -1435,6 +1436,34 @@ func blockTime(ts string) (uint64, bool) {
 // (user, key, contract or system address), per the node's system.verify_address.
 func validIdentity(addr string) bool {
 	return sdk.VerifyAddress(addr) != string(sdk.AddressDomainUnknown)
+}
+
+// slippageFloor reads a min_amount_out value and reports whether it is a usable
+// floor: decimal digits only, no sign, no leading zero, at least 1, and within
+// uint256's 78 digits.
+//
+// RP-8 gates the swap on the floor being PRESENT, on the reasoning that a map
+// lands at a moment any mapper picks, so a swap with no floor could be traded
+// against. A value of "0" satisfies presence and nothing else: the DEX pool
+// checks `if MinAmountOut != nil`, so "0" is forwarded and passes trivially,
+// making it identical in effect to the absent case RP-8 exists to refuse. A
+// non-numeric or negative value is the same hole by another route. Each of
+// them turned RP-8 into a formality that an instruction could opt out of.
+//
+// A value that is not a usable floor is treated as absent, which puts the
+// deposit on RP-8's own path: no swap runs and the amount is owed home for the
+// depositor to claim. That is deliberately not a refusal -- the instruction is
+// already final on L1, so refusing the map would strand the funds.
+func slippageFloor(v string) (string, bool) {
+	if len(v) == 0 || len(v) > 78 || v[0] == '0' {
+		return "", false // "" , over uint256, and "0"/"0123" alike
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return "", false // a sign, a decimal point, or anything else
+		}
+	}
+	return v, true
 }
 
 // namedIdentity reads the identity an instruction value names, canonical, and

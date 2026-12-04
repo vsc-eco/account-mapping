@@ -383,3 +383,57 @@ func TestUSDCSWAP1_EthereumPayoutByBareAddress(t *testing.T) {
 		}
 	}
 }
+
+// RP-8 required a floor to be PRESENT. "0" satisfied presence and nothing
+// else: the pool checks `if MinAmountOut != nil`, so "0" was forwarded and
+// passed trivially, which is exactly the unprotected swap RP-8 refuses. These
+// values are now read as no floor at all, so no swap runs and the deposit is
+// owed home.
+func TestUSDCSWAP1_AFloorlikeValueThatProtectsNothingIsNotAFloor(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"1", true},
+		{"900", true},
+		{"12345678901234567890", true},
+		{strings.Repeat("9", 78), true},  // uint256's width
+		{strings.Repeat("9", 79), false}, // past it
+		{"0", false},                     // forwarded and passes trivially
+		{"00", false},
+		{"0900", false}, // leading zero
+		{"-1", false},   // negative: the DX-H5 shape
+		{"+1", false},
+		{"1.5", false},
+		{"1e9", false},
+		{" 1", false},
+		{"abc", false},
+		{"", false},
+	} {
+		got, ok := slippageFloor(tc.in)
+		if ok != tc.want || (tc.want && got != tc.in) {
+			t.Errorf("slippageFloor(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.in, tc.want)
+		}
+	}
+}
+
+func TestUSDCSWAP1_AZeroFloorIsOwedHomeNotSwapped(t *testing.T) {
+	for _, floor := range []string{"0", "-1", "abc"} {
+		w := newRP7World(t)
+		sent := routerWatch(t)
+		dc := DepositContractAddress(rp7Vault)
+		n, _, nodes := w.mine(1,
+			transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+			depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000),
+				"swap_to=hive:bob&asset_out=hbd&min_amount_out="+floor))
+		if err := mapContract(n, nodes, 1); err != nil {
+			t.Fatalf("min_amount_out=%s: contract map: %v", floor, err)
+		}
+		if len(*sent) != 0 {
+			t.Errorf("min_amount_out=%s reached the router unprotected: %v", floor, *sent)
+		}
+		if got := GetBalance(constants.OwedHomeHoldAccount, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+			t.Errorf("min_amount_out=%s: owed-home holds %s USDC, want 3000000", floor, got)
+		}
+	}
+}
