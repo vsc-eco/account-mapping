@@ -1072,12 +1072,16 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 		// A5: a destination that is not a Magi identity is ignored and the
 		// deposit stays with the depositor. Refusing the map instead would
 		// strand the ETH on L1, since the depositor-signed calldata is final.
-		if len(instr) > 11 && instr[:11] == "deposit_to=" && validIdentity(instr[11:]) {
-			dest = instr[11:]
-			explicit = true
+		if len(instr) > 11 && instr[:11] == "deposit_to=" {
+			if id, ok := namedIdentity(instr[11:]); ok {
+				dest = id
+				explicit = true
+			}
 		}
-		if len(instr) > 8 && instr[:8] == "swap_to=" && validIdentity(instr[8:]) {
-			swapTo = instr[8:]
+		if len(instr) > 8 && instr[:8] == "swap_to=" {
+			if id, ok := namedIdentity(instr[8:]); ok {
+				swapTo = id
+			}
 		}
 		if len(instr) > 10 && instr[:10] == "asset_out=" {
 			assetOut = instr[10:]
@@ -1431,6 +1435,35 @@ func blockTime(ts string) (uint64, bool) {
 // (user, key, contract or system address), per the node's system.verify_address.
 func validIdentity(addr string) bool {
 	return sdk.VerifyAddress(addr) != string(sdk.AddressDomainUnknown)
+}
+
+// namedIdentity reads the identity an instruction value names, canonical, and
+// reports whether it named one at all.
+//
+// It accepts the bare 0x form of an Ethereum address as the DID it stands for,
+// which the 128-byte recipient bound makes necessary rather than convenient: a
+// MagiDeposit recipient field is capped at MaxDepositRecipientLen, and a swap
+// that pays out on Ethereum needs 135 bytes when its address is spelled as a
+// full did:pkh:eip155:1: DID -- it cannot be sent. The same instruction naming
+// the bare address needs 118 and fits. Without this, an Ethereum payout is not
+// expressible through the deposit channel at all, and because A5 ignores a
+// value it does not recognise, asking for one failed silently.
+//
+// The 0x form is turned into a DID by decoding the address and re-deriving it
+// (crypto.AddressToDID), never by pasting the prefix onto the text, so the
+// result is always correctly EIP-55 checksummed whatever case was sent.
+// Everything else is canonicalized and left to sdk.VerifyAddress, so a
+// hive: account is unaffected and a DID that was sent in the wrong case comes
+// out canonical -- which is what reaches the DEX router as the recipient.
+func namedIdentity(v string) (string, bool) {
+	if len(v) == 42 && (v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) {
+		if addr, err := crypto.HexToAddress(v[2:]); err == nil {
+			return crypto.AddressToDID(addr), true
+		}
+		return "", false
+	}
+	id := crypto.CanonicalIdentity(v)
+	return id, validIdentity(id)
 }
 
 func requireValidRecipient(to string) error {

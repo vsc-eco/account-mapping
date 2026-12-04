@@ -322,3 +322,64 @@ func TestUSDCSWAP1_TheRecipientBoundIsTheInstructionBudget(t *testing.T) {
 		t.Fatalf("an empty recipient: %v, want refused at parse", err)
 	}
 }
+
+// The bare 0x form of an Ethereum address names the identity it stands for, so
+// an Ethereum payout fits the 128-byte recipient bound (see
+// TestUSDCSWAP1_TheRecipientBoundIsTheInstructionBudget). It is turned into a
+// DID by re-deriving it, so the result is EIP-55 checksummed whatever case
+// arrived -- and ALLOW-1 stays closed, because a hive: account is untouched.
+func TestUSDCSWAP1_NamedIdentityAcceptsTheBare0xForm(t *testing.T) {
+	const addr = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
+	canon := "did:pkh:eip155:1:" + addr
+	for _, tc := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{addr, canon, true},
+		{strings.ToLower(addr), canon, true},                      // re-derived, not pasted
+		{strings.ToUpper("0x") + addr[2:], canon, true},           // 0X prefix
+		{strings.ToLower(canon), canon, true},                     // a DID in the wrong case
+		{canon, canon, true},                                      //
+		{"hive:bob", "hive:bob", true},                            //
+		{"hive:Alice", "", false},                                 // ALLOW-1: still refused
+		{"bob-hive:mallory", "", false},                           //
+		{"not an address", "", false},                             //
+		{"0xZZ2d35Cc6634C0532925a3b844Bc454e4438f44e", "", false}, // 42 chars, not hex
+		{"0x742d", "", false},                                     // too short
+	} {
+		got, ok := namedIdentity(tc.in)
+		if ok != tc.ok || (tc.ok && got != tc.want) {
+			t.Errorf("namedIdentity(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// End to end: a USDC deposit asking to be paid out on Ethereum, named in the
+// bare 0x form, reaches the router with a canonical DID recipient.
+func TestUSDCSWAP1_EthereumPayoutByBareAddress(t *testing.T) {
+	const addr = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
+	instr := "swap_to=" + strings.ToLower(addr) + "&asset_out=eth&min_amount_out=1000000000000000&destination_chain=ETH"
+	if len(instr) > constants.MaxDepositRecipientLen {
+		t.Fatalf("the instruction needs %d bytes, past the %d-byte bound", len(instr), constants.MaxDepositRecipientLen)
+	}
+	w := newRP7World(t)
+	sent := routerWatch(t)
+	dc := DepositContractAddress(rp7Vault)
+	n, _, nodes := w.mine(1,
+		transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
+		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), instr))
+	if err := mapContract(n, nodes, 1); err != nil {
+		t.Fatalf("contract map: %v", err)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("router called %d times, want once: %v", len(*sent), *sent)
+	}
+	for _, want := range []string{
+		`"recipient":"did:pkh:eip155:1:` + addr + `"`, // checksummed, though sent lower-case
+		`"asset_in":"USDC"`, `"asset_out":"eth"`, `"destination_chain":"ETH"`,
+	} {
+		if !strings.Contains((*sent)[0], want) {
+			t.Errorf("router payload %s\n\tmissing %s", (*sent)[0], want)
+		}
+	}
+}
