@@ -277,7 +277,7 @@ func TestGLAM1_ETHWithdrawalCarriesItsGasLimit(t *testing.T) {
 
 // GLAM-1: a fee bump re-signs the withdrawal with the gas limit it was signed with.
 func TestGLAM1_ReplaceKeepsTheGasLimit(t *testing.T) {
-	rpBridge(t, big.NewInt(0), "hive:alice")
+	rpBridge(t, big.NewInt(constants.MinGasReserve), "hive:alice") // the bump's extra gas comes from the reserve
 	as(t, "hive:alice", rpNow)
 	if _, err := HandleUnmapETH(&TransferParams{Amount: "10000000000000000", To: "0x00000000000000000000000000000000000000e2", Asset: "eth", GasLimit: 207_391}, [20]byte{1}, 1); err != nil {
 		t.Fatal(err)

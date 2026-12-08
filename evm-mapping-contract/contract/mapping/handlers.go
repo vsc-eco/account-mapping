@@ -654,35 +654,39 @@ func logUnmap(ps PendingSpend, debited *big.Int, gasFromUser bool) {
 // beyond what ps prepaid (A14): gas units at feeCap, less ps.GasCost. Only one
 // transaction at the nonce mines, so the prepaid amount grows to the dearest
 // version signed. It comes from the gas reserve, as ERC-20 withdrawal gas
-// does, and from the books of a superseded generation that sent ps (A01). At
-// most what the reserve holds is taken: a roll is how a stuck queue gets free
-// and is never refused for gas; a shortfall is logged (gasdebt) for the
-// operator's books-vs-L1 alarm. Before, this gas was booked nowhere and
-// the 1% deposit tax surplus hid the drift.
-func chargeResignGas(ps *PendingSpend, gasUnits, feeCap uint64) {
-	noteSignedFee(ps, gasUnits, feeCap, false) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
+// does, and from the books of a superseded generation that sent ps (A01).
+//
+// EVM-RESIGN-GASDEBT-DRIFT-1 (owner 12-08, option A): a version the reserve
+// cannot cover in full is refused before anything is booked or signed, so
+// the vault never burns ETH nobody booked (other users' ETH). The withdrawal
+// keeps its current version and waits for lower gas or a to_reserve top-up,
+// as the BTC contract refuses a fee-bump re-drive the free fee reserve cannot
+// cover (utxo-mapping unmapping.go, HandleRedriveUnmap). Before, a shortfall
+// was only logged (gasdebt) and the version was signed anyway.
+func chargeResignGas(ps *PendingSpend, gasUnits, feeCap uint64) error {
 	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(gasUnits), new(big.Int).SetUint64(feeCap))
 	prepaid := new(big.Int)
 	if ps.GasCost != nil {
 		prepaid.Set(ps.GasCost)
 	}
 	extra := new(big.Int).Sub(maxFee, prepaid)
+	if reserve := getGasReserve(); extra.Cmp(reserve) > 0 {
+		return ce.NewContractError(ce.ErrBalance, "the gas reserve holds "+reserve.String()+
+			" wei, less than the "+extra.String()+" wei this re-signed version could burn beyond what the withdrawal prepaid: "+
+			"it waits for lower gas or a to_reserve top-up (EVM-RESIGN-GASDEBT-DRIFT-1)")
+	}
+	noteSignedFee(ps, gasUnits, feeCap, false) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
 	if extra.Sign() <= 0 {
-		return
+		return nil
 	}
-	charged := minBig(extra, getGasReserve())
-	if charged.Sign() > 0 {
-		deductGasReserve(charged)
-		TrackReserveSpend(charged)
-		if g, ok := SpendGen(ps); ok && g.Status != VaultStatusActive {
-			addVaultBook(g.Generation, constants.NativeAsset, new(big.Int).Neg(minBig(charged, VaultBook(g.Generation, constants.NativeAsset))))
-		}
+	deductGasReserve(extra)
+	TrackReserveSpend(extra)
+	if g, ok := SpendGen(ps); ok && g.Status != VaultStatusActive {
+		addVaultBook(g.Generation, constants.NativeAsset, new(big.Int).Neg(minBig(extra, VaultBook(g.Generation, constants.NativeAsset))))
 	}
-	ps.GasCost = prepaid.Add(prepaid, charged)
-	addSpendReserveExtra(ps.Nonce, charged) // EVM-FEE-1: the reserve's share of the prepaid gas
-	if short := new(big.Int).Sub(extra, charged); short.Sign() > 0 {
-		sdk.Log("gasdebt|n=" + strconv.FormatUint(ps.Nonce, 10) + "|v=" + short.String())
-	}
+	ps.GasCost = prepaid.Add(prepaid, extra)
+	addSpendReserveExtra(ps.Nonce, extra) // EVM-FEE-1: the reserve's share of the prepaid gas
+	return nil
 }
 
 // errRefundWhilePaused: A04, as THORChain's chain halt stops the value path. A
@@ -1998,7 +2002,9 @@ func HandleReplaceWithdrawal(vaultAddress [20]byte, chainId uint64) error {
 	if ps.Asset != constants.NativeAsset {
 		gasUnits = TokenGasLimit(ps.GasLimit)
 	}
-	chargeResignGas(ps, gasUnits, gasFeeCap)
+	if err := chargeResignGas(ps, gasUnits, gasFeeCap); err != nil {
+		return err
+	}
 	sighash := ComputeSighash(unsigned)
 	sdk.TssSignKey(spendKeyName(ps), sighash)
 
@@ -2335,7 +2341,9 @@ func HandleRollWithdrawal(nonce uint64, vaultAddress [20]byte, chainId uint64) e
 		return ce.NewContractError(ce.ErrArithmetic, "gas fee cap overflow", "rollWithdrawal")
 	}
 	unsigned := BuildETHWithdrawalTx(chainId, confirmedNonce, gasTipCap, gasFeeCap, snapshottedVault, big.NewInt(0))
-	chargeResignGas(ps, constants.ETHTransferGas, gasFeeCap)
+	if err := chargeResignGas(ps, constants.ETHTransferGas, gasFeeCap); err != nil {
+		return err
+	}
 	sdk.TssSignKey(spendKeyName(ps), ComputeSighash(unsigned))
 	sdk.StateSetObject(cooldownKey, strconv.FormatUint(env.BlockHeight, 10))
 	ps.Rolled = true
