@@ -1022,18 +1022,6 @@ func hasToReserveInstruction(instructions []string) bool {
 	return false
 }
 
-// routeDeposit returns the L2 destination for a deposit, or dispatches a DEX
-// swap (returning "") when swap_to/asset_out instructions are present.
-//
-// review6 follow-up: callers pass ONLY depositor-authorized instructions.
-// Native ETH sources them from the PROVEN L1 calldata (parseCalldataInstructions
-// in HandleMap), so honoring deposit_to / swap_to here is safe — the depositor
-// signed them. ERC-20 no longer calls routeDeposit at all (it settles to the
-// sender's DID) because a Transfer event carries no depositor-signed intent.
-// chainId is threaded so the default DID derives from the deposit chain.
-// held is true when the deposit is owed home (a swap its sender asked for that
-// did not run): the caller credits OwedHomeHoldAccount, not dest, and dest is
-// the address it is owed to (for the deposit log).
 // swapRecipient returns the identity a `swap_to=` directive names, or "" when
 // the instructions ask for no swap (or name something that is not a usable
 // identity, which routeDeposit also ignores).
@@ -1053,6 +1041,18 @@ func swapRecipient(instructions []string) string {
 	return ""
 }
 
+// routeDeposit returns the L2 destination for a deposit, or dispatches a DEX
+// swap (returning "") when swap_to/asset_out instructions are present.
+//
+// review6 follow-up: callers pass ONLY depositor-authorized instructions.
+// Native ETH sources them from the PROVEN L1 calldata (parseCalldataInstructions
+// in HandleMap), so honoring deposit_to / swap_to here is safe — the depositor
+// signed them. ERC-20 no longer calls routeDeposit at all (it settles to the
+// sender's DID) because a Transfer event carries no depositor-signed intent.
+// chainId is threaded so the default DID derives from the deposit chain.
+// held is true when the deposit is owed home (a swap its sender asked for that
+// did not run): the caller credits OwedHomeHoldAccount, not dest, and dest is
+// the address it is owed to (for the deposit log).
 func routeDeposit(sender [20]byte, instructions []string, asset string, amount *big.Int, chainId uint64) (string, bool) {
 	did := crypto.AddressToDID(sender)
 	dest := did
