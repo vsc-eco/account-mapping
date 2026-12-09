@@ -148,8 +148,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 			} else {
 				IncBalance(dest, "eth", credit)
 			}
-			logDepositCredit(dest, sender, credit, "eth", req.BlockHeight, uint64(req.TxIndex))
 		}
+		logDepositOutcome(dest, instructions, sender, credit, "eth", req.BlockHeight, uint64(req.TxIndex))
 		TrackDeposit("eth", amount, new(big.Int))
 		targets.book("eth", amount)
 		return nil
@@ -197,7 +197,7 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		// A plain token transfer carries no instruction (a CEX withdrawal looks like
 		// this): refundable to the address it came from.
 		markRefundable(dest, tokenInfo.Symbol, credited)
-		logDepositCredit(dest, sender, credited, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex))
+		logDepositCredit(dest, sender, credited, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex), false)
 		TrackDeposit(tokenInfo.Symbol, amount, new(big.Int))
 		targets.book(tokenInfo.Symbol, amount)
 		// CRIT #8 / W4 Cluster A + CRIT #14 logIndex: lock observed slot
@@ -1034,6 +1034,25 @@ func hasToReserveInstruction(instructions []string) bool {
 // held is true when the deposit is owed home (a swap its sender asked for that
 // did not run): the caller credits OwedHomeHoldAccount, not dest, and dest is
 // the address it is owed to (for the deposit log).
+// swapRecipient returns the identity a `swap_to=` directive names, or "" when
+// the instructions ask for no swap (or name something that is not a usable
+// identity, which routeDeposit also ignores).
+//
+// Deliberately a separate read of the instruction list rather than another
+// return value from routeDeposit: the swap recipient is wanted only by the
+// deposit log, and widening routeDeposit's signature would touch every one of
+// its call sites for a value they do not use.
+func swapRecipient(instructions []string) string {
+	for _, instr := range instructions {
+		if len(instr) > 8 && instr[:8] == "swap_to=" {
+			if id, ok := namedIdentity(instr[8:]); ok {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
 func routeDeposit(sender [20]byte, instructions []string, asset string, amount *big.Int, chainId uint64) (string, bool) {
 	did := crypto.AddressToDID(sender)
 	dest := did
@@ -1083,6 +1102,9 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 				swapTo = id
 			}
 		}
+		// NOTE: swapRecipient() below must stay in step with this branch — the
+		// deposit log reads the recipient back through it (logDepositOutcome).
+
 		if len(instr) > 10 && instr[:10] == "asset_out=" {
 			assetOut = instr[10:]
 		}
