@@ -241,6 +241,13 @@ type ParsedTx struct {
 	// cap (legacy / EIP-2930: both the gas price). 0 when unreadable.
 	GasTipCap uint64
 	GasFeeCap uint64
+	// Type is the EIP-2718 type (0 legacy), Gas the gas limit, and ExtraLists
+	// whether the tx carries anything the bridge never signs: a non-empty access
+	// list, an EIP-7702 authorization list, or blob fields
+	// (EVM-THEFT-FEE-SUBSTITUTION-BLIND-1).
+	Type       byte
+	Gas        uint64
+	ExtraLists bool
 }
 
 // DexInstruction for swap routing

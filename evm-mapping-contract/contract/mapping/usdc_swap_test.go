@@ -77,7 +77,7 @@ func TestUSDCSWAP1_ETHThroughMagiDepositSwapsToo(t *testing.T) {
 	w := newRP7World(t)
 	sent := routerWatch(t)
 	n, _, nodes := w.mine(1, depositLog(DepositContractAddress(rp7Vault), rp7User, [20]byte{},
-		big.NewInt(1e18), "swap_to=hive:bob&asset_out=hbd&min_amount_out=1"))
+		big.NewInt(1e18), "swap_to=hive:bob&asset_out=hbd&min_amount_out=1&destination_chain=MAGI"))
 	if err := mapContract(n, nodes, 0); err != nil {
 		t.Fatalf("contract map: %v", err)
 	}
@@ -120,11 +120,10 @@ func TestUSDCSWAP1_BareIdentityRecipientIsStillADepositTo(t *testing.T) {
 	}
 }
 
-// A5 preserved: a recipient that asks for nothing usable credits the
-// depositor's own DID, and is refundable because nothing explicit was asked
-// for. A recipient that DOES ask for a swap it cannot run is owed home instead
-// (see TestUSDCSWAP1_AnUnrunnableSwapIsOwedHome) -- it is not silently kept.
-func TestUSDCSWAP1_UnusableRecipientCreditsTheDepositor(t *testing.T) {
+// EXPLICIT-1 (owner 12-02, replaces A5's credit-the-depositor): a recipient that
+// asks for nothing usable is owed home and refunded on Ethereum; it is never
+// credited to the depositor's own Magi account.
+func TestUSDCSWAP1_UnusableRecipientIsOwedHome(t *testing.T) {
 	for _, recipient := range []string{"not an address", "bob-hive:mallory",
 		"deposit_to=not an address", "asset_out=hbd&min_amount_out=1", "x=1"} {
 		w := newRP7World(t)
@@ -137,14 +136,14 @@ func TestUSDCSWAP1_UnusableRecipientCreditsTheDepositor(t *testing.T) {
 			t.Fatalf("%q: contract map: %v", recipient, err)
 		}
 		did := crypto.AddressToDID(rp7User)
-		if got := GetBalance(did, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
-			t.Errorf("%q: the depositor has %s USDC, want the whole 3000000", recipient, got)
+		if got := GetBalance(did, "USDC"); got.Sign() != 0 {
+			t.Errorf("%q: the depositor was credited %s USDC on Magi, want owed home", recipient, got)
 		}
 		if len(*sent) != 0 {
 			t.Errorf("%q: reached the router: %v", recipient, *sent)
 		}
-		if r := getRefundable(did, "USDC"); r == nil || r.Cmp(big.NewInt(3_000_000)) != 0 {
-			t.Errorf("%q: refundable %v, want the whole 3000000 (nothing explicit was asked for)", recipient, r)
+		if got := GetBalance(constants.OwedHomeHoldAccount, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+			t.Errorf("%q: owed-home holds %s USDC, want the whole 3000000", recipient, got)
 		}
 	}
 }
@@ -209,7 +208,7 @@ func TestUSDCSWAP1_ARouterReenteringMapCannotCreditTheTokenDepositTwice(t *testi
 	dc := DepositContractAddress(rp7Vault)
 	n, receipt, nodes := w.mine(1,
 		transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000),
-		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), "swap_to=hive:bob&asset_out=hbd&min_amount_out=1"))
+		depositLog(dc, rp7User, rp7USDC, big.NewInt(3_000_000), "swap_to=hive:bob&asset_out=hbd&min_amount_out=1&destination_chain=MAGI"))
 
 	sdk.StateSetObject(constants.RouterContractIdKey, "vsc1router")
 	calls := 0
@@ -283,8 +282,11 @@ func TestUSDCSWAP1_TooManyInstructionsRouteNothing(t *testing.T) {
 	if len(*sent) != 0 {
 		t.Fatalf("an over-cap recipient reached the router: %v", *sent)
 	}
-	if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
-		t.Fatalf("the depositor has %s USDC, want the whole 3000000 back", got)
+	if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Sign() != 0 {
+		t.Fatalf("the depositor was credited %s USDC on Magi, want owed home (EXPLICIT-1)", got)
+	}
+	if got := GetBalance(constants.OwedHomeHoldAccount, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Fatalf("owed-home holds %s USDC, want the whole 3000000", got)
 	}
 }
 

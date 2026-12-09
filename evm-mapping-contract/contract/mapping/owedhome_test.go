@@ -24,7 +24,9 @@ func ohSender() ([20]byte, string, string) {
 	return a, crypto.AddressToDID(a), crypto.AddressToHex(a)
 }
 
-func TestOwedHome_FailedDepositSwapIsOwedAPlainDepositIsNot(t *testing.T) {
+// EXPLICIT-1 (owner 12-02): a plain deposit is owed home too, like a swap that
+// did not run; only an explicit deposit_to is credited.
+func TestOwedHome_PlainDepositAndFailedSwapAreBothOwed(t *testing.T) {
 	sender, did, _ := ohSender()
 	sdk.ResetStubState()
 	sdk.StateSetObject(constants.RouterContractIdKey, "vsc1router")
@@ -34,17 +36,17 @@ func TestOwedHome_FailedDepositSwapIsOwedAPlainDepositIsNot(t *testing.T) {
 	})
 	defer sdk.ResetStubState()
 	plain, failed, unrun := big.NewInt(2e16), big.NewInt(1e16), big.NewInt(5e15)
-	if dest, held := routeDeposit(sender, nil, "eth", plain, 1); dest != did || held {
-		t.Fatalf("plain deposit: %s held=%v", dest, held)
+	if dest, held := routeDeposit(sender, nil, "eth", plain, 1); dest != did || !held {
+		t.Fatalf("plain deposit: %s held=%v, want %s held", dest, held, did)
 	}
-	if getRefundable(did, "eth").Cmp(plain) != 0 || getOwedHome(did, "eth").Sign() != 0 {
-		t.Fatalf("plain deposit: refundable %s owed %s, want %s / 0", getRefundable(did, "eth"), getOwedHome(did, "eth"), plain)
+	if getRefundable(did, "eth").Sign() != 0 || getOwedHome(did, "eth").Cmp(plain) != 0 || GetBalance(did, "eth").Sign() != 0 {
+		t.Fatalf("plain deposit: refundable %s owed %s balance %s, want 0 / %s / 0", getRefundable(did, "eth"), getOwedHome(did, "eth"), GetBalance(did, "eth"), plain)
 	}
-	if dest, held := routeDeposit(sender, []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=999999"}, "eth", failed, 1); dest != did || !held {
+	if dest, held := routeDeposit(sender, []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=999999", "destination_chain=MAGI"}, "eth", failed, 1); dest != did || !held {
 		t.Fatalf("failed swap: %s held=%v, want %s held", dest, held, did)
 	}
-	if getRefundable(did, "eth").Cmp(plain) != 0 || getOwedHome(did, "eth").Cmp(failed) != 0 {
-		t.Fatalf("failed swap: refundable %s owed %s, want the plain only / 1e16", getRefundable(did, "eth"), getOwedHome(did, "eth"))
+	if getRefundable(did, "eth").Sign() != 0 || getOwedHome(did, "eth").Cmp(new(big.Int).Add(plain, failed)) != 0 {
+		t.Fatalf("failed swap: refundable %s owed %s, want 0 / 3e16", getRefundable(did, "eth"), getOwedHome(did, "eth"))
 	}
 	if l := owedHomeList(); len(l) != 1 || l[0] != "eth|"+did {
 		t.Fatalf("owed list %v", l)
@@ -53,15 +55,23 @@ func TestOwedHome_FailedDepositSwapIsOwedAPlainDepositIsNot(t *testing.T) {
 	if _, held := routeDeposit(sender, []string{"swap_to=hive:bob", "asset_out=hbd"}, "eth", unrun, 1); !held {
 		t.Fatal("an unrun swap was not held")
 	}
-	if getOwedHome(did, "eth").Cmp(big.NewInt(15e15)) != 0 || len(owedHomeList()) != 1 {
+	if getOwedHome(did, "eth").Cmp(big.NewInt(35e15)) != 0 || len(owedHomeList()) != 1 {
 		t.Fatalf("owed %s, list %v", getOwedHome(did, "eth"), owedHomeList())
 	}
-	// deposit_to (explicit) is where its sender put it: neither.
-	if dest, held := routeDeposit(sender, []string{"deposit_to=hive:bob", "swap_to=hive:bob", "asset_out=hbd", "min_amount_out=1"}, "eth", failed, 1); dest != "hive:bob" || held {
+	// deposit_to (explicit) with no swap is where its sender put it: neither.
+	if dest, held := routeDeposit(sender, []string{"deposit_to=hive:bob"}, "eth", failed, 1); dest != "hive:bob" || held {
 		t.Fatalf("explicit: %s held=%v", dest, held)
 	}
-	if getOwedHome(did, "eth").Cmp(big.NewInt(15e15)) != 0 || getOwedHome("hive:bob", "eth").Sign() != 0 {
+	if getOwedHome(did, "eth").Cmp(big.NewInt(35e15)) != 0 || getOwedHome("hive:bob", "eth").Sign() != 0 {
 		t.Fatal("an explicit deposit_to was marked owed")
+	}
+	// R2 (12-02): a swap that also names deposit_to and does not run (no
+	// destination chain here) is owed home to the sender, never credited there.
+	if dest, held := routeDeposit(sender, []string{"deposit_to=hive:bob", "swap_to=hive:bob", "asset_out=hbd", "min_amount_out=1"}, "eth", failed, 1); dest != did || !held {
+		t.Fatalf("swap with deposit_to: %s held=%v, want %s held", dest, held, did)
+	}
+	if getOwedHome(did, "eth").Cmp(big.NewInt(45e15)) != 0 || getOwedHome("hive:bob", "eth").Sign() != 0 {
+		t.Fatalf("swap with deposit_to: owed %s, want 45e15 (35e15 + the 1e16 swap) to the sender", getOwedHome(did, "eth"))
 	}
 }
 

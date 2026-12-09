@@ -232,16 +232,22 @@ func TestRP7_OnlyThePayingTransferIsTakenFromTheERC20Path(t *testing.T) {
 	if err := mapERC20(n, receipt, nodes, 1); err == nil {
 		t.Fatal("the paying transfer was mappable through the ERC-20 path")
 	}
-	if GetBalance("hive:bob", "USDC").Cmp(big.NewInt(3_000_000)) != 0 || GetBalance(crypto.AddressToDID(wallet), "USDC").Cmp(big.NewInt(5_000_000)) != 0 {
-		t.Fatalf("bob %s wallet %s, want 3000000 and 5000000", GetBalance("hive:bob", "USDC"), GetBalance(crypto.AddressToDID(wallet), "USDC"))
+	// EXPLICIT-1: bob gets exactly what the Deposit log names; the unrelated
+	// plain transfer is owed home to the wallet, never credited to it.
+	wdid := crypto.AddressToDID(wallet)
+	if GetBalance("hive:bob", "USDC").Cmp(big.NewInt(3_000_000)) != 0 || GetBalance(wdid, "USDC").Sign() != 0 ||
+		getOwedHome(wdid, "USDC").Cmp(big.NewInt(5_000_000)) != 0 {
+		t.Fatalf("bob %s wallet %s owed %s, want 3000000, 0 and 5000000", GetBalance("hive:bob", "USDC"), GetBalance(wdid, "USDC"), getOwedHome(wdid, "USDC"))
 	}
 
+	// A recipient that is neither a Magi account nor usable instructions is owed
+	// home in full, never credited to the sender's Magi account.
 	n, _, nodes = w.mine(1, depositLog(dc, wallet, [20]byte{}, big.NewInt(1e18), "not a magi account"))
 	if err := mapContract(n, nodes, 0); err != nil {
 		t.Fatal(err)
 	}
-	if GetBalance(crypto.AddressToDID(wallet), "eth").Cmp(big.NewInt(1e18)) != 0 {
-		t.Fatal("an invalid recipient was not credited to the sender (in full)")
+	if GetBalance(wdid, "eth").Sign() != 0 || getOwedHome(wdid, "eth").Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("invalid recipient: wallet %s owed %s, want 0 and 1 ETH", GetBalance(wdid, "eth"), getOwedHome(wdid, "eth"))
 	}
 }
 
@@ -282,8 +288,10 @@ func TestERC20PAYLOAD1_Base64ReceiptProof(t *testing.T) {
 	if err := mapERC20B64(n, nodes, 0); err != nil {
 		t.Fatalf("base64 map: %v", err)
 	}
-	if got := GetBalance(crypto.AddressToDID(rp7User), "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
-		t.Fatalf("credited %s, want 3000000", got)
+	// EXPLICIT-1: the plain transfer maps (the point here: the base64 proof is
+	// accepted) and is owed home in full, not credited.
+	if got := getOwedHome(crypto.AddressToDID(rp7User), "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Fatalf("owed home %s, want 3000000", got)
 	}
 	if err := mapERC20(n, receipt, nodes, 0); err == nil || !strings.Contains(err.Error(), "already processed") {
 		t.Fatalf("the hex form after the base64 map: %v, want already processed", err)

@@ -60,7 +60,11 @@ func newRollWorld(t *testing.T) *rollWorld {
 		Asset: "eth", UnsignedTxHex: hex.EncodeToString(orig), BlockHeight: 100, VaultAtQueue: vaultHex})
 	SetConfirmedNonce(0)
 	SetPendingNonce(1)
-	SetSupply("eth", Supply{Active: new(big.Int), User: new(big.Int), Fee: new(big.Int)})
+	// A funded gas reserve, as on mainnet (0.07 ETH, 12-08): a roll's extra gas
+	// beyond the prepaid comes from it (A14), and a version it cannot cover is
+	// refused (EVM-RESIGN-GASDEBT-DRIFT-1).
+	sdk.StateSetObject(constants.GasReserveKey, "1000000000000000")
+	SetSupply("eth", Supply{Active: wei("1000000000000000"), User: new(big.Int), Fee: new(big.Int)})
 	return w
 }
 
@@ -156,8 +160,9 @@ func TestD3_RollMinedRefundsTheWithdrawer(t *testing.T) {
 	if GetConfirmedNonce() != 1 || GetPendingSpend(0) != nil {
 		t.Fatalf("queue not advanced: n=%d", GetConfirmedNonce())
 	}
-	if s := GetSupply("eth"); s.Active.Cmp(big.NewInt(1e18)) != 0 || s.User.Cmp(big.NewInt(1e18)) != 0 {
-		t.Fatalf("supply not restored: %+v", s)
+	// Custody = the withdrawer's restored 1 ETH + what the gas reserve holds.
+	if s := GetSupply("eth"); s.Active.Cmp(new(big.Int).Add(big.NewInt(1e18), getGasReserve())) != 0 || s.User.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("supply not restored: %+v (reserve %s)", s, getGasReserve())
 	}
 }
 
@@ -368,8 +373,8 @@ func TestA24_ResignsNeedAnActiveKeyAndProvenDropsSignNothing(t *testing.T) {
 
 // A14: a replacement or a roll may burn more L1 gas than the withdrawal
 // prepaid; the extra comes from the gas reserve (and the custody) when it is
-// signed, never more than once per price, and a roll is not refused when the
-// reserve is short (the debt is logged).
+// signed, never more than once per price, and a version the reserve cannot
+// cover is refused (EVM-RESIGN-GASDEBT-DRIFT-1).
 func TestA14_ResignGasIsBooked(t *testing.T) {
 	defer sdk.ResetStubState()
 	w := newRollWorld(t)
@@ -403,18 +408,17 @@ func TestA14_ResignGasIsBooked(t *testing.T) {
 		t.Fatalf("reserve %s after a roll at the same price", got)
 	}
 
-	// A short reserve: the roll goes through, the reserve is emptied, the debt
-	// is logged.
+	// A short reserve: the roll is refused and the reserve is untouched
+	// (EVM-RESIGN-GASDEBT-DRIFT-1; row32_resign_reserve_test.go).
 	w = newRollWorld(t)
 	sdk.StateSetObject(constants.GasReserveKey, "1000")
 	SetSupply("eth", Supply{Active: wei("1000"), User: new(big.Int), Fee: new(big.Int)})
 	w.last = 100 + constants.WithdrawalRollWindow
 	w.header(w.last, [32]byte{}, [32]byte{})
-	if err := w.roll(); err != nil {
-		t.Fatalf("roll with a short reserve: %v", err)
+	if err := w.roll(); err == nil || !strings.Contains(err.Error(), "EVM-RESIGN-GASDEBT-DRIFT-1") {
+		t.Fatalf("roll with a short reserve: %v, want it refused", err)
 	}
-	logs := sdk.TestLogs()
-	if getGasReserve().Sign() != 0 || len(logs) == 0 || !strings.Contains(strings.Join(logs, "\n"), "gasdebt|n=0|v=146999999999000") {
-		t.Fatalf("reserve %s, logs %v: want it emptied and the rest logged", getGasReserve(), logs)
+	if getGasReserve().Cmp(wei("1000")) != 0 || GetPendingSpend(0).Rolled {
+		t.Fatalf("reserve %s rolled %v: want both untouched", getGasReserve(), GetPendingSpend(0).Rolled)
 	}
 }

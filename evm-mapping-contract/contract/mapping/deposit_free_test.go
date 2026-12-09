@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"evm-mapping-contract/contract/blocklist"
+	"evm-mapping-contract/contract/constants"
 	"evm-mapping-contract/contract/crypto"
 	"evm-mapping-contract/contract/rlp"
 
@@ -19,7 +20,10 @@ import (
 // fee reserve is funded by top-ups) and THORChain charges only outbound.
 // The MagiDeposit and ERC-20 paths are in prooffee_test.go and rp7_test.go;
 // this is the plain ETH transfer to the vault (handlers.go, "eth").
-func TestDEPOSITFREE1_PlainETHDepositIsCreditedInFull(t *testing.T) {
+// EXPLICIT-1 (owner 12-02): a plain ETH transfer carries no instruction, so it
+// is credited to nobody: it is held and owed home in full (no fee at deposit,
+// DEPOSIT-FREE-1), and the keeper sends it back to the address.
+func TestDEPOSITFREE1_PlainETHDepositIsOwedHomeInFull(t *testing.T) {
 	w := newRP7World(t)
 	SetProofFee("eth", big.NewInt(1e14))
 	raw := mapceiTx(t, big.NewInt(1e18), nil)
@@ -42,8 +46,14 @@ func TestDEPOSITFREE1_PlainETHDepositIsCreditedInFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	depositor := crypto.AddressToDID(sender)
-	if got := GetBalance(depositor, "eth"); got.Cmp(big.NewInt(1e18)) != 0 {
-		t.Fatalf("depositor holds %s, want the whole 1 ETH", got)
+	if got := GetBalance(depositor, "eth"); got.Sign() != 0 {
+		t.Fatalf("depositor's Magi account holds %s, want nothing (EXPLICIT-1)", got)
+	}
+	if got := getOwedHome(depositor, "eth"); got.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("owed home %s, want the whole 1 ETH", got)
+	}
+	if got := GetBalance(constants.OwedHomeHoldAccount, "eth"); got.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("owed-home hold %s, want the whole 1 ETH", got)
 	}
 	if feeBalance("eth").Sign() != 0 {
 		t.Fatalf("fee account %s after a deposit, want nothing", feeBalance("eth"))
@@ -54,8 +64,8 @@ func TestDEPOSITFREE1_PlainETHDepositIsCreditedInFull(t *testing.T) {
 	if s := GetSupply("eth"); s.User.Cmp(big.NewInt(1e18)) != 0 || s.Active.Cmp(big.NewInt(1e18)) != 0 {
 		t.Fatalf("supply %+v, want 1 ETH user and active", s)
 	}
-	if got := getRefundable(depositor, "eth"); got.Cmp(big.NewInt(1e18)) != 0 {
-		t.Fatalf("refundable %s, want the whole 1 ETH", got)
+	if got := getRefundable(depositor, "eth"); got.Sign() != 0 {
+		t.Fatalf("refundable %s, want nothing: it is owed home, not left on the account", got)
 	}
 	ethInvariant(t, "after a free deposit")
 }

@@ -45,6 +45,24 @@ func wantOneDepositLog(t *testing.T, mark int, want string) {
 	}
 }
 
+// wantRefundLogOnly checks EXPLICIT-1's line for a deposit credited to nobody:
+// no "map|" (credit) line at all, and exactly the one "maprefund|" line.
+func wantRefundLogOnly(t *testing.T, mark int, want string) {
+	t.Helper()
+	if got := depositLogs(mark); len(got) != 0 {
+		t.Fatalf("credit lines %q for a deposit credited to nobody, want none", got)
+	}
+	var refunds []string
+	for _, l := range sdk.TestLogs()[mark:] {
+		if strings.HasPrefix(l, "maprefund|") {
+			refunds = append(refunds, l)
+		}
+	}
+	if len(refunds) != 1 || refunds[0] != want {
+		t.Fatalf("refund lines %q, want exactly [%q]", refunds, want)
+	}
+}
+
 // A plain ETH transfer to the vault; calldata may carry instructions.
 func mineETHTransfer(t *testing.T, w *rp7World, value *big.Int, data []byte) VerificationRequest {
 	t.Helper()
@@ -71,7 +89,9 @@ func mapceiSender(t *testing.T) [20]byte {
 	return sender
 }
 
-func TestDEPOSITLOG1_PlainETHToItsSender(t *testing.T) {
+// EXPLICIT-1: a plain ETH transfer is owed home to its sender, so it is listed
+// as a refund (maprefund, r=noinstr), never as a credit (map).
+func TestDEPOSITLOG1_PlainETHIsARefundToItsSender(t *testing.T) {
 	w := newRP7World(t)
 	mark := len(sdk.TestLogs())
 	req := mineETHTransfer(t, w, big.NewInt(1e18), nil)
@@ -79,8 +99,11 @@ func TestDEPOSITLOG1_PlainETHToItsSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := mapceiSender(t)
-	wantOneDepositLog(t, mark, "map|t="+crypto.AddressToDID(s)+"|f="+crypto.AddressToHex(s)+
-		"|a=1000000000000000000|as=eth|bn="+strconv.FormatUint(req.BlockHeight, 10)+"|ti=1")
+	wantRefundLogOnly(t, mark, "maprefund|t="+crypto.AddressToDID(s)+"|f="+crypto.AddressToHex(s)+
+		"|a=1000000000000000000|as=eth|bn="+strconv.FormatUint(req.BlockHeight, 10)+"|ti=1|r=noinstr")
+	if got := getOwedHome(crypto.AddressToDID(s), "eth"); got.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("owed home %s, want 1 ETH", got)
+	}
 }
 
 func TestDEPOSITLOG1_PlainETHToADepositToInstruction(t *testing.T) {
@@ -119,7 +142,9 @@ func TestDEPOSITLOG1_MagiDepositETHAndToken(t *testing.T) {
 		"|a=3000000|as=usdc|bn="+strconv.FormatUint(n, 10)+"|ti=1")
 }
 
-func TestDEPOSITLOG1_PlainERC20ToItsSender(t *testing.T) {
+// EXPLICIT-1: a plain token transfer (a CEX withdrawal looks like this) is
+// owed home to its sender and listed as a refund, never as a credit.
+func TestDEPOSITLOG1_PlainERC20IsARefundToItsSender(t *testing.T) {
 	w := newRP7World(t)
 	wallet := [20]byte{0: 0x5a, 19: 0xfe}
 	mark := len(sdk.TestLogs())
@@ -127,8 +152,11 @@ func TestDEPOSITLOG1_PlainERC20ToItsSender(t *testing.T) {
 	if err := mapERC20(n, receipt, nodes, 0); err != nil {
 		t.Fatal(err)
 	}
-	wantOneDepositLog(t, mark, "map|t="+crypto.AddressToDID(wallet)+"|f="+crypto.AddressToHex(wallet)+
-		"|a=5000000|as=usdc|bn="+strconv.FormatUint(n, 10)+"|ti=1")
+	wantRefundLogOnly(t, mark, "maprefund|t="+crypto.AddressToDID(wallet)+"|f="+crypto.AddressToHex(wallet)+
+		"|a=5000000|as=usdc|bn="+strconv.FormatUint(n, 10)+"|ti=1|r=noinstr")
+	if got := GetBalance(crypto.AddressToDID(wallet), "USDC"); got.Sign() != 0 {
+		t.Fatalf("the wallet's Magi account holds %s USDC, want nothing", got)
+	}
 }
 
 func TestDEPOSITLOG1_NoLineWhenNothingIsCredited(t *testing.T) {

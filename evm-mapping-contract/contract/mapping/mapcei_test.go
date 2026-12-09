@@ -52,7 +52,7 @@ func bytesOf(t *testing.T, h string) []byte {
 // once, never twice.
 func TestMAPCEI1_ARouterReenteringMapCannotCreditTheDepositTwice(t *testing.T) {
 	w := newRP7World(t)
-	raw := mapceiTx(t, big.NewInt(1e18), []byte("swap_to=hive:bob&asset_out=hbd&min_amount_out=1"))
+	raw := mapceiTx(t, big.NewInt(1e18), []byte("swap_to=hive:bob&asset_out=hbd&min_amount_out=1&destination_chain=MAGI"))
 	txRoot, txNodes := buildSingleLeafMPT(raw)
 	receipt := append([]byte{0x02}, rlp.EncodeList(rlp.EncodeUint64(1), rlp.EncodeUint64(30_000),
 		rlp.EncodeBytes(make([]byte, 256)), rlp.EncodeList())...)

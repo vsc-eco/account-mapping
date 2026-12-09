@@ -110,7 +110,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		// review6 follow-up: native-ETH routing intent is read from the PROVEN
 		// L1 calldata (parsedTx.Data), which the depositor signed over — NOT
 		// from params.Instructions, which the relayer supplies and could forge.
-		// Empty calldata => no instructions => credit the sender's derived DID.
+		// Empty calldata => no instructions => owed home to the sender, never
+		// credited (EXPLICIT-1, routeDeposit).
 		instructions := parseCalldataInstructions(calldata)
 
 		// to_reserve: the depositor directs the WHOLE deposit into the gas
@@ -144,11 +145,12 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		dest, held := routeDeposit(sender, instructions, "eth", credit, chainId)
 		if dest != "" {
 			if held {
-				IncBalance(constants.OwedHomeHoldAccount, "eth", credit)
+				// EXPLICIT-1: owed home and already held by routeDeposit; never a credit.
+				logDepositRefund(dest, sender, credit, "eth", req.BlockHeight, uint64(req.TxIndex), refundReason(instructions))
 			} else {
 				IncBalance(dest, "eth", credit)
+				logDepositCredit(dest, sender, credit, "eth", req.BlockHeight, uint64(req.TxIndex))
 			}
-			logDepositCredit(dest, sender, credit, "eth", req.BlockHeight, uint64(req.TxIndex))
 		}
 		TrackDeposit("eth", amount, new(big.Int))
 		targets.book("eth", amount)
@@ -184,20 +186,18 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 			return err
 		}
 
-		// review6 follow-up: ERC-20 deposits settle ONLY to the sender's derived
-		// Magi account. A standard ERC-20 transfer exposes no depositor-signed
-		// intent channel — the bridge proves a fixed-schema Transfer event, not
-		// the depositor's calldata — so relayer-supplied instructions are
-		// untrusted and ignored here. Cross-account routing / swaps for tokens
-		// require a future depositor-signed mechanism (e.g. a deposit-wrapper
-		// EVM contract that emits an instruction-bearing event).
-		dest := crypto.AddressToDID(sender)
-		credited := amount // DEPOSIT-FREE-1: credited in full
-		IncBalance(dest, tokenInfo.Symbol, credited)
-		// A plain token transfer carries no instruction (a CEX withdrawal looks like
-		// this): refundable to the address it came from.
-		markRefundable(dest, tokenInfo.Symbol, credited)
-		logDepositCredit(dest, sender, credited, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex))
+		// review6 follow-up: a standard ERC-20 transfer exposes no
+		// depositor-signed intent channel (the bridge proves a fixed-schema
+		// Transfer event, not the depositor's calldata), so relayer-supplied
+		// instructions are untrusted and ignored here. Token deposits that carry
+		// instructions go through MagiDeposit.depositToken (deposit_contract.go).
+		// EXPLICIT-1 (owner 12-02, THORChain): with no instruction a plain token
+		// transfer (a CEX withdrawal looks like this) is credited to nobody: it
+		// is held and owed home, and the bot's keeper sends it back to the
+		// address on Ethereum.
+		owedTo := crypto.AddressToDID(sender)
+		holdOwedHome(owedTo, tokenInfo.Symbol, amount)
+		logDepositRefund(owedTo, sender, amount, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex), "noinstr")
 		TrackDeposit(tokenInfo.Symbol, amount, new(big.Int))
 		targets.book(tokenInfo.Symbol, amount)
 		// CRIT #8 / W4 Cluster A + CRIT #14 logIndex: lock observed slot
@@ -654,34 +654,39 @@ func logUnmap(ps PendingSpend, debited *big.Int, gasFromUser bool) {
 // beyond what ps prepaid (A14): gas units at feeCap, less ps.GasCost. Only one
 // transaction at the nonce mines, so the prepaid amount grows to the dearest
 // version signed. It comes from the gas reserve, as ERC-20 withdrawal gas
-// does, and from the books of a superseded generation that sent ps (A01). At
-// most what the reserve holds is taken: a roll is how a stuck queue gets free
-// and is never refused for gas; a shortfall is logged (gasdebt) for the
-// operator's books-vs-L1 alarm. Before, this gas was booked nowhere and
-// the 1% deposit tax surplus hid the drift.
-func chargeResignGas(ps *PendingSpend, gasUnits, feeCap uint64) {
+// does, and from the books of a superseded generation that sent ps (A01).
+//
+// EVM-RESIGN-GASDEBT-DRIFT-1 (owner 12-08, option A): a version the reserve
+// cannot cover in full is refused before anything is booked or signed, so
+// the vault never burns ETH nobody booked (other users' ETH). The withdrawal
+// keeps its current version and waits for lower gas or a to_reserve top-up,
+// as the BTC contract refuses a fee-bump re-drive the free fee reserve cannot
+// cover (utxo-mapping unmapping.go, HandleRedriveUnmap). Before, a shortfall
+// was only logged (gasdebt) and the version was signed anyway.
+func chargeResignGas(ps *PendingSpend, gasUnits, feeCap uint64) error {
 	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(gasUnits), new(big.Int).SetUint64(feeCap))
 	prepaid := new(big.Int)
 	if ps.GasCost != nil {
 		prepaid.Set(ps.GasCost)
 	}
 	extra := new(big.Int).Sub(maxFee, prepaid)
+	if reserve := getGasReserve(); extra.Cmp(reserve) > 0 {
+		return ce.NewContractError(ce.ErrBalance, "the gas reserve holds "+reserve.String()+
+			" wei, less than the "+extra.String()+" wei this re-signed version could burn beyond what the withdrawal prepaid: "+
+			"it waits for lower gas or a to_reserve top-up (EVM-RESIGN-GASDEBT-DRIFT-1)")
+	}
+	noteSignedFee(ps, gasUnits, feeCap, false) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
 	if extra.Sign() <= 0 {
-		return
+		return nil
 	}
-	charged := minBig(extra, getGasReserve())
-	if charged.Sign() > 0 {
-		deductGasReserve(charged)
-		TrackReserveSpend(charged)
-		if g, ok := SpendGen(ps); ok && g.Status != VaultStatusActive {
-			addVaultBook(g.Generation, constants.NativeAsset, new(big.Int).Neg(minBig(charged, VaultBook(g.Generation, constants.NativeAsset))))
-		}
+	deductGasReserve(extra)
+	TrackReserveSpend(extra)
+	if g, ok := SpendGen(ps); ok && g.Status != VaultStatusActive {
+		addVaultBook(g.Generation, constants.NativeAsset, new(big.Int).Neg(minBig(extra, VaultBook(g.Generation, constants.NativeAsset))))
 	}
-	ps.GasCost = prepaid.Add(prepaid, charged)
-	addSpendReserveExtra(ps.Nonce, charged) // EVM-FEE-1: the reserve's share of the prepaid gas
-	if short := new(big.Int).Sub(extra, charged); short.Sign() > 0 {
-		sdk.Log("gasdebt|n=" + strconv.FormatUint(ps.Nonce, 10) + "|v=" + short.String())
-	}
+	ps.GasCost = prepaid.Add(prepaid, extra)
+	addSpendReserveExtra(ps.Nonce, extra) // EVM-FEE-1: the reserve's share of the prepaid gas
+	return nil
 }
 
 // errRefundWhilePaused: A04, as THORChain's chain halt stops the value path. A
@@ -778,6 +783,12 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	// withdrawal itself is never a 0-value transfer to the vault (an ETH one
 	// carries its amount, an ERC-20 one goes to the token).
 	if ps.Rolled && parsedTx.To == snapshottedVault && new(big.Int).SetBytes(parsedTx.Value).Sign() == 0 {
+		// EVM-THEFT-FEE-SUBSTITUTION-BLIND-1: the roll too must stay within the
+		// gas terms the bridge signed; a copy that burns more is a theft.
+		if mismatch := gasSubstitution(ps, parsedTx); mismatch != nil {
+			haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error())
+			return nil
+		}
 		if isPaused() {
 			return errRefundWhilePaused
 		}
@@ -1011,6 +1022,61 @@ func parseCalldataInstructions(calldata []byte) []string {
 	return out
 }
 
+// expandInstructionKey maps a short instruction key to its long form (EXPLICIT-1
+// / D1): s=swap_to, a=asset_out, c=destination_chain, m=min_amount_out,
+// d=deposit_to. Anything else is returned unchanged.
+func expandInstructionKey(instr string) string {
+	if len(instr) < 2 || instr[1] != '=' {
+		return instr
+	}
+	switch instr[0] {
+	case 's':
+		return "swap_to" + instr[1:]
+	case 'a':
+		return "asset_out" + instr[1:]
+	case 'c':
+		return "destination_chain" + instr[1:]
+	case 'm':
+		return "min_amount_out" + instr[1:]
+	case 'd':
+		return "deposit_to" + instr[1:]
+	}
+	return instr
+}
+
+// positiveInteger reports whether s is a base-10 integer above zero (digits
+// only), the only min_amount_out that protects a swap.
+func positiveInteger(s string) bool {
+	if s == "" || len(s) > 78 {
+		return false
+	}
+	nonZero := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		if c != '0' {
+			nonZero = true
+		}
+	}
+	return nonZero
+}
+
+// evmSwapSettles reports whether a swap paid from Ethereum may settle on chain
+// (EXPLICIT-1 / D2). It must be named: HIVE, ETH, or MAGI written out. Not BTC: a
+// BTC payout that fails after the swap goes back to the router's refundTo, the
+// MAGI return address this bridge passes (the sender's did:pkh), so it would
+// land on a Magi balance (dex-router-v2 settlementRefundTo); Altera refuses it
+// for the same reason (evmSwapDeposit.ts).
+func evmSwapSettles(chain string) bool {
+	switch strings.ToUpper(strings.TrimSpace(chain)) {
+	case "HIVE", "ETH", "MAGI":
+		return true
+	}
+	return false
+}
+
 // hasToReserveInstruction reports whether the depositor asked to route the whole
 // deposit into the ETH gas reserve. Takes precedence over any other instruction.
 func hasToReserveInstruction(instructions []string) bool {
@@ -1027,35 +1093,46 @@ func hasToReserveInstruction(instructions []string) bool {
 //
 // review6 follow-up: callers pass ONLY depositor-authorized instructions.
 // Native ETH sources them from the PROVEN L1 calldata (parseCalldataInstructions
-// in HandleMap), so honoring deposit_to / swap_to here is safe — the depositor
-// signed them. ERC-20 no longer calls routeDeposit at all (it settles to the
-// sender's DID) because a Transfer event carries no depositor-signed intent.
+// in HandleMap) and MagiDeposit from its Deposit log's recipient field
+// (deposit_contract.go), so honoring deposit_to / swap_to here is safe: the
+// depositor signed them. A plain ERC-20 transfer never calls routeDeposit (a
+// Transfer event carries no depositor-signed intent): it is owed home.
 // chainId is threaded so the default DID derives from the deposit chain.
-// held is true when the deposit is owed home (a swap its sender asked for that
-// did not run): the caller credits OwedHomeHoldAccount, not dest, and dest is
-// the address it is owed to (for the deposit log).
+// held is true when the deposit is owed home (EXPLICIT-1: no usable instruction,
+// or a swap that did not run): routeDeposit has already held it on
+// OwedHomeHoldAccount and recorded the debt, and dest is the address it is owed
+// to (for the refund log). The caller credits nothing.
 func routeDeposit(sender [20]byte, instructions []string, asset string, amount *big.Int, chainId uint64) (string, bool) {
 	did := crypto.AddressToDID(sender)
 	dest := did
 	explicit := false
 	var swapTo, assetOut, destChain string
 	var minAmountOut *string
-	// A deposit that lands on the depositor's own account by default (no usable
-	// instruction, or a swap that did not run) is refundable: that account has no
-	// RC unless it holds HBD, so sendHome must be able to return it. A swap the
-	// depositor asked for (swap_to) that did not run is also owed home: the
-	// mapping bot sends it back to the address (THORChain refundTx).
+	// EXPLICIT-1 (owner 12-02, THORChain): a deposit is credited only to an
+	// account the depositor's own signed instructions name (deposit_to). Every
+	// other deposit that does not end in a swap (no instruction, an unusable one,
+	// an incomplete swap, a swap that did not run) is OWED HOME: the caller holds
+	// it on OwedHomeHoldAccount (holdOwedHome) and the bot's keeper sends it back
+	// to the address on Ethereum, as THORChain refunds an inbound with an empty or
+	// invalid memo (handler_observed_tx_helpers.go refundTx). It is never credited
+	// to the sender's own Magi account. It is held HERE (holdOwedHome credits the
+	// hold before it records the debt, so a dust amount can leave the hold);
+	// held=true tells the caller it is already held and dest is the sender's
+	// did:pkh, the address it is owed to.
+	// R2 (12-02 review; BTC MapSwap / SENDER-REFUND-1, THORChain refundTx): a
+	// deposit that asks for a swap is a swap. If it does not run, or the router
+	// leaves part of it, it goes back to the sender on Ethereum, never to a Magi
+	// balance, even one named by deposit_to (owner 11-21: a swap ends on Magi only
+	// when its sender was a Magi balance). deposit_to credits only a deposit that
+	// asks for no swap.
+	swapAsked := false
 	fallback := func() (string, bool) {
-		switch {
-		case explicit:
-		case swapTo != "":
-			resetOwedHomeReverts(dest, asset)
-			recordOwedHome(dest, asset, amount)
-			return dest, true
-		default:
-			markRefundable(dest, asset, amount)
+		if explicit && !swapAsked {
+			return dest, false
 		}
-		return dest, false
+		resetOwedHomeReverts(did, asset)
+		holdOwedHome(did, asset, amount)
+		return did, true
 	}
 
 	// MED-66 (T2-7/CF-EVM-4) site 2: bound the instruction list. Routing needs
@@ -1068,9 +1145,13 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 	if len(instructions) > constants.MaxDepositInstructions {
 		return fallback()
 	}
-	for _, instr := range instructions {
-		// A5: a destination that is not a Magi identity is ignored and the
-		// deposit stays with the depositor. Refusing the map instead would
+	for _, raw := range instructions {
+		// EXPLICIT-1 / D1: the short keys MagiDeposit's 128-byte recipient needs
+		// (s, a, c, m, d) mean exactly the long ones (THORChain compacts its memos
+		// for chain size limits the same way: "=" for swap, one-letter assets).
+		instr := expandInstructionKey(raw)
+		// A5: a destination that is not a Magi identity is ignored, so the
+		// deposit is owed home (EXPLICIT-1). Refusing the map instead would
 		// strand the ETH on L1, since the depositor-signed calldata is final.
 		if len(instr) > 11 && instr[:11] == "deposit_to=" {
 			if id, ok := namedIdentity(instr[11:]); ok {
@@ -1078,7 +1159,8 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 				explicit = true
 			}
 		}
-		if len(instr) > 8 && instr[:8] == "swap_to=" {
+		if len(instr) >= 8 && instr[:8] == "swap_to=" {
+			swapAsked = true
 			if id, ok := namedIdentity(instr[8:]); ok {
 				swapTo = id
 			}
@@ -1101,9 +1183,13 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 
 	// RP-8: a swap runs at the moment the map lands, which any mapper picks.
 	// Without the depositor's min_amount_out that timing could be used to
-	// trade against the swap, so it is honoured only with one; otherwise the
-	// deposit is credited in its own asset to dest.
-	if swapTo != "" && assetOut != "" && minAmountOut != nil {
+	// trade against the swap, so it is honoured only with a positive one (as the
+	// BTC mapping contract refuses 0). EXPLICIT-1 / D2: and only with a
+	// destination chain the swap may settle on from Ethereum (THORChain always
+	// names the target chain; nothing defaults into an internal balance).
+	// Otherwise the deposit is owed home (fallback), or credited to an explicit
+	// deposit_to.
+	if swapTo != "" && assetOut != "" && minAmountOut != nil && positiveInteger(*minAmountOut) && evmSwapSettles(destChain) {
 		routerIdPtr := sdk.StateGetObject(constants.RouterContractIdKey)
 		if routerIdPtr == nil || *routerIdPtr == "" {
 			return fallback()
@@ -1131,7 +1217,10 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 			Recipient:        swapTo,
 			DestinationChain: destChain,
 			MinAmountOut:     minAmountOut,
-			ReturnAddress:    &ReturnAddress{Chain: "MAGI", Address: dest},
+			// R2: a payout that comes back after the swap is owed home to the
+			// sender's address (creditWithdrawalRefund holds it for an Ethereum
+			// identity), never credited to a deposit_to account.
+			ReturnAddress: &ReturnAddress{Chain: "MAGI", Address: did},
 		})
 
 		// A9 (RV re-verify): call the router with try/catch so a router that
@@ -1165,20 +1254,16 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 			// Say why (as the BTC mapping contract's "swaprefund|...|r=" line does):
 			// without it a swap that did not run looks like a plain deposit to the
 			// user, the indexer and the bot.
-			sdk.Log("swapfail|t=" + dest + "|a=" + asset + "|d=" + amount.String() + "|r=" + tryCallError(result))
+			sdk.Log("swapfail|t=" + did + "|a=" + asset + "|d=" + amount.String() + "|r=" + tryCallError(result))
 			return fallback()
 		}
 		if unspent.Sign() > 0 {
 			// A router that reports success but left part of the deposit unpulled:
 			// that part would stay on this contract's own account for good.
 			DecBalance(selfAddr, asset, unspent)
-			if explicit {
-				IncBalance(dest, asset, unspent)
-			} else {
-				resetOwedHomeReverts(dest, asset)
-				holdOwedHome(dest, asset, unspent)
-			}
-			sdk.Log("swapleft|t=" + dest + "|a=" + asset + "|d=" + unspent.String())
+			resetOwedHomeReverts(did, asset) // R2: owed home, even with deposit_to
+			holdOwedHome(did, asset, unspent)
+			sdk.Log("swapleft|t=" + did + "|a=" + asset + "|d=" + unspent.String())
 		}
 		return "", false
 	}
@@ -1917,7 +2002,9 @@ func HandleReplaceWithdrawal(vaultAddress [20]byte, chainId uint64) error {
 	if ps.Asset != constants.NativeAsset {
 		gasUnits = TokenGasLimit(ps.GasLimit)
 	}
-	chargeResignGas(ps, gasUnits, gasFeeCap)
+	if err := chargeResignGas(ps, gasUnits, gasFeeCap); err != nil {
+		return err
+	}
 	sighash := ComputeSighash(unsigned)
 	sdk.TssSignKey(spendKeyName(ps), sighash)
 
@@ -2026,9 +2113,13 @@ func HandleClearNonce(chainId uint64, proof L1ProofOfDrop) error {
 	// L1-proof-of-drop gate: clearNonce previously had no proof anchor at
 	// all. Verify the proof binds the cleared nonce to a reverted-receipt
 	// or block-inclusion-without-tx event on L1.
-	if err := verifyL1ProofOfDrop(&proof, ps, chainId); err != nil {
+	dg, err := verifyL1ProofOfDrop(&proof, ps, chainId)
+	if err != nil {
 		return ce.WrapContractError(ce.ErrTransaction, err, "L1ProofOfDrop verify failed")
 	}
+	// EVM-DROP-GAS-UNSETTLED-1: read before DeletePendingSpend clears them.
+	settled := *ps
+	userGas, tokenGasFee := spendGasShares(ps)
 
 	// A24: no 0-value self-transfer is signed here. The proof (a reverted
 	// receipt, the only type accepted) shows the nonce already spent on L1, so
@@ -2046,6 +2137,7 @@ func HandleClearNonce(chainId uint64, proof L1ProofOfDrop) error {
 	// those nonces. The head's nonce was consumed on L1 (the proof shows its tx
 	// mined and reverted), so only the confirmed nonce moves.
 	DeletePendingSpend(confirmedNonce)
+	settleDroppedGas(&settled, userGas, tokenGasFee, dg)
 	sdk.Log(
 		"withdrawal_lifecycle " + `{"action":"clearNonce","nonce":` + strconv.FormatUint(
 			confirmedNonce,
@@ -2107,9 +2199,13 @@ func HandleExpireWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64) e
 	if proof.Type == "" {
 		return errors.New("expireWithdrawal: L1-proof-of-drop is mandatory (proves the L1 tx did not execute)")
 	}
-	if err := verifyL1ProofOfDrop(&proof, ps, chainId); err != nil {
+	dg, err := verifyL1ProofOfDrop(&proof, ps, chainId)
+	if err != nil {
 		return errors.New("L1ProofOfDrop verify failed: " + err.Error())
 	}
+	// EVM-DROP-GAS-UNSETTLED-1: read before DeletePendingSpend clears them.
+	settled := *ps
+	userGas, tokenGasFee := spendGasShares(ps)
 
 	// N-01: the proof is a reverted receipt, so this is the reverted refund,
 	// revert fee included, as confirmSpend would give.
@@ -2118,6 +2214,7 @@ func HandleExpireWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64) e
 	NonceAdvance(ps, 1)
 	// RP-11: no pending-nonce reset (see HandleClearNonce).
 	DeletePendingSpend(nonce)
+	settleDroppedGas(&settled, userGas, tokenGasFee, dg)
 	sdk.Log(
 		"withdrawal_lifecycle " + `{"action":"expireWithdrawal","nonce":` + strconv.FormatUint(
 			nonce,
@@ -2157,9 +2254,13 @@ func HandleCancelMyWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64)
 	if proof.Type == "" {
 		return errors.New("cancelMyWithdrawal: proof MANDATORY")
 	}
-	if err := verifyL1ProofOfDrop(&proof, ps, chainId); err != nil {
+	dg, err := verifyL1ProofOfDrop(&proof, ps, chainId)
+	if err != nil {
 		return errors.New("L1ProofOfDrop verify failed: " + err.Error())
 	}
+	// EVM-DROP-GAS-UNSETTLED-1: read before DeletePendingSpend clears them.
+	settled := *ps
+	userGas, tokenGasFee := spendGasShares(ps)
 	// A24: no self-transfer is signed (see HandleClearNonce): the proven nonce
 	// is already spent on L1.
 	//
@@ -2170,6 +2271,7 @@ func HandleCancelMyWithdrawal(nonce uint64, proof L1ProofOfDrop, chainId uint64)
 	NonceAdvance(ps, 1)
 	// RP-11: no pending-nonce reset (see HandleClearNonce).
 	DeletePendingSpend(nonce)
+	settleDroppedGas(&settled, userGas, tokenGasFee, dg)
 	sdk.Log(
 		"withdrawal_lifecycle " + `{"action":"cancelMyWithdrawal","nonce":` + strconv.FormatUint(
 			nonce,
@@ -2239,7 +2341,9 @@ func HandleRollWithdrawal(nonce uint64, vaultAddress [20]byte, chainId uint64) e
 		return ce.NewContractError(ce.ErrArithmetic, "gas fee cap overflow", "rollWithdrawal")
 	}
 	unsigned := BuildETHWithdrawalTx(chainId, confirmedNonce, gasTipCap, gasFeeCap, snapshottedVault, big.NewInt(0))
-	chargeResignGas(ps, constants.ETHTransferGas, gasFeeCap)
+	if err := chargeResignGas(ps, constants.ETHTransferGas, gasFeeCap); err != nil {
+		return err
+	}
 	sdk.TssSignKey(spendKeyName(ps), ComputeSighash(unsigned))
 	sdk.StateSetObject(cooldownKey, strconv.FormatUint(env.BlockHeight, 10))
 	ps.Rolled = true
@@ -2300,16 +2404,24 @@ func HandleClearTestnetState() error {
 // vault-binding then unconditionally rejects; re-enabling requires a sound
 // redefinition + team review (LOCKED D-E-4). Both: blocklist.GetHeader forces
 // block to be ZK-anchored; proof.TxNonce == ps.Nonce.
-func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64) error {
+// dropGas is what a reverted-receipt drop proof shows about the gas the
+// withdrawal burned (EVM-DROP-GAS-UNSETTLED-1): the proven receipt's
+// cumulative gas and the tx's effective price at its block, so the drop paths
+// settle it as confirmSpend does.
+type dropGas struct {
+	cumulative, price, block, txIndex uint64
+}
+
+func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64) (*dropGas, error) {
 	if proof == nil || ps == nil {
-		return errors.New("nil proof or pending spend")
+		return nil, errors.New("nil proof or pending spend")
 	}
 	if proof.TxNonce != ps.Nonce {
-		return errors.New("proof tx_nonce does not match pending spend nonce")
+		return nil, errors.New("proof tx_nonce does not match pending spend nonce")
 	}
 	header := blocklist.GetHeader(proof.BlockHeight)
 	if header == nil {
-		return errors.New("proof block not anchored")
+		return nil, errors.New("proof block not anchored")
 	}
 	switch proof.Type {
 	case L1ProofTypeRevertedReceipt:
@@ -2326,7 +2438,7 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		// EVM-T1: base64 proofs; the receipt and the tx are the proven leaves.
 		proofBytes, err := base64.StdEncoding.DecodeString(proof.ReceiptProof)
 		if err != nil {
-			return errors.New("receipt_proof is not base64")
+			return nil, errors.New("receipt_proof is not base64")
 		}
 		receiptBytes, err := mpt.VerifyProof(
 			header.ReceiptsRoot,
@@ -2334,7 +2446,7 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 			splitProofNodes(proofBytes),
 		)
 		if err != nil {
-			return errors.New("receipt proof verification failed")
+			return nil, errors.New("receipt proof verification failed")
 		}
 		// Parse status: receipt RLP first field after type-byte strip is status.
 		data := receiptBytes
@@ -2343,10 +2455,10 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		}
 		items, err := rlp.DecodeList(data)
 		if err != nil || len(items) < 1 {
-			return errors.New("malformed receipt")
+			return nil, errors.New("malformed receipt")
 		}
 		if items[0].AsUint64() != 0 {
-			return errors.New("receipt status != 0 — tx not reverted")
+			return nil, errors.New("receipt status != 0 — tx not reverted")
 		}
 		// review6 H10: bind the proven receipt to the L1 tx via the
 		// transactions trie at the SAME TxIndex. The raw tx carries the
@@ -2354,21 +2466,21 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		// proof.TxNonce is decoupled from the proven L1 slot.
 		txProofBytes, err := base64.StdEncoding.DecodeString(proof.TxProof)
 		if err != nil || len(txProofBytes) == 0 {
-			return errors.New("Type A requires tx_proof (base64) for nonce binding")
+			return nil, errors.New("Type A requires tx_proof (base64) for nonce binding")
 		}
 		txBytes, err := mpt.VerifyProof(header.TransactionsRoot, mpt.RLPEncodeKey(proof.TxIndex), splitProofNodes(txProofBytes))
 		if err != nil {
-			return errors.New("tx proof verification failed")
+			return nil, errors.New("tx proof verification failed")
 		}
 		parsed, err := parseTransaction(txBytes)
 		if err != nil {
-			return errors.New("failed to parse proven tx: " + err.Error())
+			return nil, errors.New("failed to parse proven tx: " + err.Error())
 		}
 		if chainId != 0 && parsed.ChainId != chainId {
-			return errors.New("proof tx chain id mismatch")
+			return nil, errors.New("proof tx chain id mismatch")
 		}
 		if parsed.Nonce != proof.TxNonce {
-			return errors.New("proven tx nonce does not match proof.tx_nonce — bind failed")
+			return nil, errors.New("proven tx nonce does not match proof.tx_nonce — bind failed")
 		}
 		// Verify the proven tx originated from the snapshotted vault. Without
 		// this, an attacker could prove a reverted receipt + a tx from any
@@ -2390,21 +2502,37 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		sPadded := padTo32(parsed.S)
 		sender, err := crypto.EcrecoverStrict(sighash, recoveryV, rPadded, sPadded)
 		if err != nil {
-			return errors.New("ecrecover on proven tx failed: " + err.Error())
+			return nil, errors.New("ecrecover on proven tx failed: " + err.Error())
 		}
 		senderHex := "0x" + hex.EncodeToString(sender[:])
 		if !strings.EqualFold(senderHex, expectedVault) {
-			return errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
+			return nil, errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
 		}
-		return nil
+		// EVM-THEFT-FEE-SUBSTITUTION-BLIND-1: the reverted tx at the nonce must be
+		// this withdrawal (or, rolled, its 0-value roll) within the gas terms the
+		// bridge signed. Anything else is not a drop of this spend: it is left
+		// for confirmSpend, which sets the theft halt (the drop path used to
+		// accept any vault-signed reverted tx at the nonce).
+		psTo, _ := crypto.HexToAddress(ps.To)
+		vaultAddr, _ := crypto.HexToAddress(ps.VaultAtQueue)
+		if ps.Rolled && parsed.To == vaultAddr && new(big.Int).SetBytes(parsed.Value).Sign() == 0 {
+			if m := gasSubstitution(ps, parsed); m != nil {
+				return nil, errors.New("proven tx is not a roll the bridge signed: " + m.Error())
+			}
+		} else if m := withdrawalContentMismatch(ps, parsed, psTo); m != nil {
+			return nil, errors.New("proven tx is not this withdrawal: " + m.Error())
+		}
+		cumulative, _ := receiptCumulativeGas(receiptBytes)
+		return &dropGas{cumulative: cumulative, price: effectiveGasPrice(parsed, header.BaseFeePerGas),
+			block: proof.BlockHeight, txIndex: proof.TxIndex}, nil
 	case L1ProofTypeBlockInclusion:
 		txBytes, err := hex.DecodeString(proof.TxAtIndexHex)
 		if err != nil {
-			return errors.New("invalid tx_at_index_hex")
+			return nil, errors.New("invalid tx_at_index_hex")
 		}
 		proofBytes, err := hex.DecodeString(proof.TxProofHex)
 		if err != nil {
-			return errors.New("invalid tx_proof_hex")
+			return nil, errors.New("invalid tx_proof_hex")
 		}
 		proven, err := mpt.VerifyProof(
 			header.TransactionsRoot,
@@ -2412,20 +2540,20 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 			splitProofNodes(proofBytes),
 		)
 		if err != nil {
-			return errors.New("tx proof verification failed")
+			return nil, errors.New("tx proof verification failed")
 		}
 		if !bytesEqual(proven, txBytes) {
-			return errors.New("tx does not match proof")
+			return nil, errors.New("tx does not match proof")
 		}
 		parsed, err := parseTransaction(txBytes)
 		if err != nil {
-			return errors.New("failed to parse proven tx: " + err.Error())
+			return nil, errors.New("failed to parse proven tx: " + err.Error())
 		}
 		if chainId != 0 && parsed.ChainId != chainId {
-			return errors.New("proof tx chain id mismatch")
+			return nil, errors.New("proof tx chain id mismatch")
 		}
 		if parsed.Nonce <= proof.TxNonce {
-			return errors.New("proof tx nonce does not exceed cleared nonce — vault has not advanced")
+			return nil, errors.New("proof tx nonce does not exceed cleared nonce — vault has not advanced")
 		}
 		// round3 H-SM1 (HIGH, double-spend): Type B previously returned nil here
 		// with NO vault-sender binding — the sibling gap H10 closed on Type A.
@@ -2445,11 +2573,11 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		sPadded := padTo32(parsed.S)
 		sender, err := crypto.EcrecoverStrict(sighash, recoveryV, rPadded, sPadded)
 		if err != nil {
-			return errors.New("ecrecover on proven tx failed: " + err.Error())
+			return nil, errors.New("ecrecover on proven tx failed: " + err.Error())
 		}
 		senderHex := "0x" + hex.EncodeToString(sender[:])
 		if !strings.EqualFold(senderHex, expectedVault) {
-			return errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
+			return nil, errors.New("proven tx sender does not match vault-at-queue — wrong-vault proof")
 		}
 		// round3 H-SM2 (HIGH, double-spend, LOCKED-DESIGN D-E-4): even with the
 		// H-SM1 vault binding above, Type B's PREMISE is unsound. EVM nonces are
@@ -2472,9 +2600,9 @@ func verifyL1ProofOfDrop(proof *L1ProofOfDrop, ps *PendingSpend, chainId uint64)
 		// (reverted-receipt at nonce N, vault-bound) + the expiry window still
 		// provide drop-recovery. The H-SM1 binding above is retained (runs first,
 		// no dead code) so a future sound redefinition starts already hardened.
-		return errors.New("Type-B (block_inclusion_without_tx) drop-proof is disabled pending team review (H-SM2: a higher-nonce tx does not prove the tx at the cleared nonce was dropped rather than paid out — double-spend). Use Type-A (reverted_receipt) or the expiry window.")
+		return nil, errors.New("Type-B (block_inclusion_without_tx) drop-proof is disabled pending team review (H-SM2: a higher-nonce tx does not prove the tx at the cleared nonce was dropped rather than paid out — double-spend). Use Type-A (reverted_receipt) or the expiry window.")
 	default:
-		return errors.New("unknown L1ProofOfDrop type: " + proof.Type)
+		return nil, errors.New("unknown L1ProofOfDrop type: " + proof.Type)
 	}
 }
 
@@ -2514,6 +2642,9 @@ func replaceCooldownKey(ps *PendingSpend, nonce uint64) string {
 // (destination, amount, token, calldata), or nil when it is. The checks are the
 // ones confirmSpend always made, moved here unchanged.
 func withdrawalContentMismatch(ps *PendingSpend, parsedTx *ParsedTx, psTo [20]byte) error {
+	if err := gasSubstitution(ps, parsedTx); err != nil {
+		return err
+	}
 	if ps.Asset == "eth" {
 		if parsedTx.To != psTo {
 			return ce.NewContractError(ce.ErrTransaction, "tx destination does not match pending spend")
@@ -2577,4 +2708,18 @@ func settleRollGas(ps *PendingSpend, parsedTx *ParsedTx, baseFee uint64) {
 			GasCost: ps.GasCost, UserGas: userGas, TokenGasFee: tokenGasFee, Price: price}, constants.ETHTransferGas)
 	}
 	clearSpendGasShares(ps.Nonce)
+}
+
+// settleDroppedGas settles a reverted withdrawal's real gas when a drop path
+// (cancelMyWithdrawal, expireWithdrawal, clearNonce) closes it, exactly as
+// confirmSpend's reverted branch does (EVM-FEE-1): the withdrawer gets back the
+// unused part of what they prepaid, the reserve what it fronted. Before, the
+// drop paths deleted the gas shares unsettled, so up to ~0.01 ETH per
+// withdrawal stayed with nobody (EVM-DROP-GAS-UNSETTLED-1; the README promises
+// the same refund as confirmSpend).
+func settleDroppedGas(settled *PendingSpend, userGas, tokenGasFee *big.Int, dg *dropGas) {
+	if dg == nil {
+		return
+	}
+	finishWithdrawalGas(settled, userGas, tokenGasFee, dg.cumulative, dg.price, dg.block, dg.txIndex)
 }

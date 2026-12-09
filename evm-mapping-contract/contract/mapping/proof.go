@@ -356,7 +356,14 @@ func parseTransaction(raw []byte) (*ParsedTx, error) {
 		if !ok {
 			return nil, ce.NewContractError(ce.ErrInput, "unsupported tx type: only legacy and types 1-4 are accepted")
 		}
-		return parseTypedTx(raw[1:], layout)
+		tx, err := parseTypedTx(raw[1:], layout)
+		if err == nil {
+			tx.Type = raw[0]
+			if raw[0] == 3 {
+				tx.ExtraLists = true // a blob tx is never one the bridge signs
+			}
+		}
+		return tx, err
 	}
 	return parseLegacyTx(raw)
 }
@@ -367,18 +374,19 @@ type typedTxLayout struct {
 	name                  string
 	fields, to, value, in int
 	tip, feeCap           int // EVM-FEE-1: fee fields (EIP-2930: the gas price in both)
+	gas, acl, auth        int // gas limit, access list, authorization list (-1: none)
 }
 
 func typedTxLayouts(txType byte) (typedTxLayout, bool) {
 	switch txType {
 	case 1: // [chainId, nonce, gasPrice, gas, to, value, data, accessList, yParity, r, s]
-		return typedTxLayout{"EIP-2930", 11, 4, 5, 6, 2, 2}, true
+		return typedTxLayout{"EIP-2930", 11, 4, 5, 6, 2, 2, 3, 7, -1}, true
 	case 2: // [chainId, nonce, maxPriorityFee, maxFee, gas, to, value, data, accessList, yParity, r, s]
-		return typedTxLayout{"EIP-1559", 12, 5, 6, 7, 2, 3}, true
+		return typedTxLayout{"EIP-1559", 12, 5, 6, 7, 2, 3, 4, 8, -1}, true
 	case 3: // [... accessList, maxFeePerBlobGas, blobVersionedHashes, yParity, r, s]
-		return typedTxLayout{"EIP-4844", 14, 5, 6, 7, 2, 3}, true
+		return typedTxLayout{"EIP-4844", 14, 5, 6, 7, 2, 3, 4, 8, -1}, true
 	case 4: // [... accessList, authorizationList, yParity, r, s]
-		return typedTxLayout{"EIP-7702", 13, 5, 6, 7, 2, 3}, true
+		return typedTxLayout{"EIP-7702", 13, 5, 6, 7, 2, 3, 4, 8, 9}, true
 	}
 	return typedTxLayout{}, false
 }
@@ -429,6 +437,13 @@ func parseTypedTx(data []byte, l typedTxLayout) (*ParsedTx, error) {
 	if v, err := items[l.feeCap].AsUint64Checked(); err == nil {
 		tx.GasFeeCap = v
 	}
+	// An unreadable gas limit reads as the maximum, so the fee bound refuses it.
+	tx.Gas = ^uint64(0)
+	if v, err := items[l.gas].AsUint64Checked(); err == nil {
+		tx.Gas = v
+	}
+	nonEmpty := func(it rlp.Item) bool { return !it.IsList || len(it.Children) > 0 }
+	tx.ExtraLists = nonEmpty(items[l.acl]) || (l.auth >= 0 && nonEmpty(items[l.auth]))
 	return tx, nil
 }
 
@@ -476,6 +491,10 @@ func parseLegacyTx(data []byte) (*ParsedTx, error) {
 	}
 	if gp, err := items[1].AsUint64Checked(); err == nil { // EVM-FEE-1: the gas price
 		parsed.GasTipCap, parsed.GasFeeCap = gp, gp
+	}
+	parsed.Gas = ^uint64(0) // unreadable reads as the maximum (fee bound refuses it)
+	if g, err := items[2].AsUint64Checked(); err == nil {
+		parsed.Gas = g
 	}
 	return parsed, nil
 }

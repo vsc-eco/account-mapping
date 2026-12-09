@@ -22,7 +22,10 @@ func shSender() [20]byte {
 	return a
 }
 
-func TestSendHome_RouteDepositMarksOnlyTheDefaultFallback(t *testing.T) {
+// EXPLICIT-1 (owner 12-02): everything but an explicit deposit_to is owed home,
+// a plain deposit (a CEX send) included; nothing is left refundable on the
+// sender's own Magi account.
+func TestSendHome_RouteDepositOwesEverythingButExplicit(t *testing.T) {
 	sender := shSender()
 	did := crypto.AddressToDID(sender)
 	amt := big.NewInt(5_000)
@@ -34,11 +37,12 @@ func TestSendHome_RouteDepositMarksOnlyTheDefaultFallback(t *testing.T) {
 		refundable int64
 		owed       bool // held and owed home (credited to the hold, not dest)
 	}{
-		{"no instruction (a CEX send)", nil, "", did, 5_000, false},
+		{"no instruction (a CEX send): held, owed home", nil, "", did, 0, true},
 		{"explicit deposit_to", []string{"deposit_to=hive:alice"}, "", "hive:alice", 0, false},
 		{"swap without min: held, owed home", []string{"swap_to=hive:bob", "asset_out=hbd"}, "fail", did, 0, true},
-		{"swap fails at the router: held, owed home", []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9"}, "fail", did, 0, true},
-		{"swap to deposit_to fails: explicit, not refundable", []string{"deposit_to=hive:alice", "swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9"}, "fail", "hive:alice", 0, false},
+		{"swap fails at the router: held, owed home", []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9", "destination_chain=MAGI"}, "fail", did, 0, true},
+		// R2 (12-02): a swap that also names deposit_to is still a swap: its failure goes home, never to deposit_to.
+		{"swap with deposit_to fails: held, owed home (R2)", []string{"deposit_to=hive:alice", "swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9", "destination_chain=MAGI"}, "fail", did, 0, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -76,7 +80,7 @@ func TestSendHome_SwapTellsTheRouterTheDepositor(t *testing.T) {
 		r := `{"ok":false,"error":"reverted"}`
 		return &r
 	})
-	routeDeposit(shSender(), []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9"}, "eth", big.NewInt(5_000), 1)
+	routeDeposit(shSender(), []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9", "destination_chain=MAGI"}, "eth", big.NewInt(5_000), 1)
 	want := `"return_address":{"chain":"MAGI","address":"` + crypto.AddressToDID(shSender()) + `"}`
 	if !strings.Contains(sent, want) {
 		t.Fatalf("router got %s, want it to carry %s", sent, want)
@@ -242,7 +246,7 @@ func TestRouteDeposit_FailedSwapLogsTheReason(t *testing.T) {
 				r := c.outcome
 				return &r
 			})
-			if got, _ := routeDeposit(shSender(), []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9"}, "eth", big.NewInt(5_000), 1); got != did {
+			if got, _ := routeDeposit(shSender(), []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9", "destination_chain=MAGI"}, "eth", big.NewInt(5_000), 1); got != did {
 				t.Fatalf("dest %q, want the sender %q", got, did)
 			}
 			found := false
@@ -264,7 +268,7 @@ func TestRouteDeposit_FailedSwapLogsTheReason(t *testing.T) {
 		r := `{"ok":true,"result":"{}"}`
 		return &r
 	})
-	routeDeposit(shSender(), []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9"}, "eth", big.NewInt(5_000), 1)
+	routeDeposit(shSender(), []string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=9", "destination_chain=MAGI"}, "eth", big.NewInt(5_000), 1)
 	for _, l := range sdk.TestLogs() {
 		if strings.HasPrefix(l, "swapfail|") {
 			t.Fatalf("a swap that ran logged %q", l)
