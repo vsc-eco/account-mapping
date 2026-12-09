@@ -202,8 +202,8 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 			} else {
 				IncBalance(dest, constants.NativeAsset, credited)
 			}
-			logDepositCredit(dest, d.sender, credited, constants.NativeAsset, req.BlockHeight, uint64(req.TxIndex))
 		}
+		logDepositOutcome(dest, instructions, d.sender, credited, constants.NativeAsset, req.BlockHeight, uint64(req.TxIndex))
 		TrackDeposit(constants.NativeAsset, d.amount, new(big.Int))
 		targets.book(constants.NativeAsset, d.amount)
 		return nil
@@ -234,8 +234,8 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 		} else {
 			IncBalance(dest, info.Symbol, credited)
 		}
-		logDepositCredit(dest, d.sender, credited, info.Symbol, req.BlockHeight, uint64(req.TxIndex))
 	}
+	logDepositOutcome(dest, instructions, d.sender, credited, info.Symbol, req.BlockHeight, uint64(req.TxIndex))
 	TrackDeposit(info.Symbol, d.amount, new(big.Int))
 	targets.book(info.Symbol, d.amount)
 	return nil
