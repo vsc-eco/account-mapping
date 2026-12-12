@@ -92,26 +92,34 @@ func TestSendHome_WithdrawalRefundsMarkedOnlyWhenNothingChanges(t *testing.T) {
 	did := crypto.AddressToDID(shSender())
 	own := crypto.AddressToHex(shSender())
 	cases := []struct {
-		name, from, to, account string
-		marked, held            bool
+		name, from, to, account, asset string
+		reverted, marked, held         bool
 	}{
-		{"a contract withdrew for the account: held, owed home", "contract:vsc1router", "0x00000000000000000000000000000000000000e2", did, false, true},
-		{"the account withdrew to its own address", did, own, did, true, false},
-		{"the account withdrew elsewhere", did, "0x00000000000000000000000000000000000000e2", did, false, false},
-		{"a hive account (a Magi sender): credited", "contract:vsc1router", own, "hive:alice", false, false},
+		{"a contract withdrew for the account: held, owed home", "contract:vsc1router", "0x00000000000000000000000000000000000000e2", did, "eth", true, false, true},
+		// SENDHOME-REFUNDABLE-STRANGER-1: marked refundable again, a stranger
+		// could re-send it at the default gas the address refuses, every round.
+		// ETH: held, the keeper sends it with the gas the address needs (a
+		// contract wallet cannot sign to move it). A token: credited, its gas
+		// cannot be raised, so held it would stay held for good (a blocklist).
+		{"the account's own-address ETH withdrawal mined and reverted: held, owed home", did, own, did, "eth", true, false, true},
+		{"the account's own-address token withdrawal mined and reverted: credited, not refundable, not held", did, own, did, "USDC", true, false, false},
+		{"the account's own-address withdrawal never mined (a cancel, a roll): credited, refundable", did, own, did, "eth", false, true, false},
+		{"the account's own-address token withdrawal never mined: credited, refundable", did, own, did, "USDC", false, true, false},
+		{"the account withdrew elsewhere", did, "0x00000000000000000000000000000000000000e2", did, "eth", true, false, false},
+		{"a hive account (a Magi sender): credited", "contract:vsc1router", own, "hive:alice", "eth", true, false, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			sdk.ResetStubState()
 			sdk.ResetTestState()
-			creditWithdrawalRefund(c.from, c.to, c.account, "eth", big.NewInt(777), true)
-			if got := getRefundable(c.account, "eth").Sign() > 0; got != c.marked {
+			creditWithdrawalRefund(c.from, c.to, c.account, c.asset, big.NewInt(777), c.reverted)
+			if got := getRefundable(c.account, c.asset).Sign() > 0; got != c.marked {
 				t.Fatalf("marked %v, want %v", got, c.marked)
 			}
-			if held := GetBalance(constants.OwedHomeHoldAccount, "eth").Sign() > 0; held != c.held {
+			if held := GetBalance(constants.OwedHomeHoldAccount, c.asset).Sign() > 0; held != c.held {
 				t.Fatalf("held %v, want %v", held, c.held)
 			}
-			if onBalance := GetBalance(c.account, "eth").Sign() > 0; onBalance == c.held {
+			if onBalance := GetBalance(c.account, c.asset).Sign() > 0; onBalance == c.held {
 				t.Fatalf("on the account's balance %v, held %v", onBalance, c.held)
 			}
 		})

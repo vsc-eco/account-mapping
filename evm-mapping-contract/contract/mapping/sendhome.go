@@ -267,11 +267,35 @@ func holdOwedHome(account, asset string, amount *big.Int) {
 // creditWithdrawalRefund puts a withdrawal that came back where it belongs: an
 // Ethereum address's swap payout (a contract withdrew for it) or owed send
 // (from the hold) is held and owed home again, never credited to its Magi
-// balance; anything else is credited to the account that paid it (a Magi
-// sender's own withdrawal), and marked refundable when it was to the
-// account's own address.
+// balance; an Ethereum account's own ETH withdrawal to its own address that
+// mined and reverted is held owed home too, and its own token withdrawal that
+// did is credited back without the refundable mark; anything else is credited
+// to the account that paid it (a Magi sender's own withdrawal), and marked
+// refundable when it was to the account's own address.
 func creditWithdrawalRefund(from, to, account, asset string, amount *big.Int, reverted bool) {
-	if strings.HasPrefix(account, evmDIDPrefix) && (strings.HasPrefix(from, "contract:") || from == constants.OwedHomeHoldAccount) {
+	evm := strings.HasPrefix(account, evmDIDPrefix)
+	// SENDHOME-REFUNDABLE-STRANGER-1: a refundable balance can be sent home by
+	// anyone (sendHome, so a CEX's refund does not need the CEX), at the
+	// default gas. If its own address refuses that, crediting it back marked it
+	// refundable again, and a stranger could repeat the send, the refund paying
+	// the fees each round. Only a mined revert (every reverted=true path proves
+	// a status-0 receipt); a cancel, a roll or the queue's refusal is marked
+	// refundable as before. What fixes the revert decides where it goes:
+	//   - ETH: the gas. A contract wallet (it cannot sign a Magi transaction)
+	//     or a delegated account needs more than the default, so it is held
+	//     owed home and the bot's keeper sends it with the gas the address
+	//     needs; MaxOwedHomeReverts bounds those sends.
+	//   - A token: its gas is fixed when it is registered, so a send to the
+	//     same address reverts again (a blocklisted holder, a paused token), and
+	//     held owed home it would stay there for good. Credited back without
+	//     the refundable mark: no stranger can re-send it, and the account can
+	//     move it elsewhere.
+	ownReverted := evm && reverted && from == account && isOwnAddress(account, to)
+	if ownReverted && asset != constants.NativeAsset {
+		IncBalance(account, asset, amount)
+		return
+	}
+	if evm && (strings.HasPrefix(from, "contract:") || from == constants.OwedHomeHoldAccount || ownReverted) {
 		// Only a send home that mined and reverted (the address refused it)
 		// counts toward MaxOwedHomeReverts; a cancel, a roll or the queue's
 		// refusal is not the address's doing.
@@ -280,7 +304,10 @@ func creditWithdrawalRefund(from, to, account, asset string, amount *big.Int, re
 			sdk.StateSetObject(owedHomeRevertKey(account, asset), strconv.FormatUint(n, 10))
 			sdk.Log("owedhome|reverted|t=" + account + "|a=" + asset + "|n=" + strconv.FormatUint(n, 10))
 		} else if from != constants.OwedHomeHoldAccount {
-			resetOwedHomeReverts(account, asset) // a new failure, not our own send's
+			// A new failure, not the keeper's own send: the keeper gets its
+			// MaxOwedHomeReverts tries (an own-address revert was at the
+			// default gas, not the gas the address needs).
+			resetOwedHomeReverts(account, asset)
 		}
 		holdOwedHome(account, asset, amount)
 		return
@@ -297,10 +324,14 @@ func noteWithdrawalRefund(from, to, account, asset string, amount *big.Int) {
 	if !strings.HasPrefix(account, evmDIDPrefix) {
 		return
 	}
-	own := strings.EqualFold(account[strings.LastIndex(account, ":")+1:], to)
-	if own {
+	if isOwnAddress(account, to) {
 		markRefundable(account, asset, amount)
 	}
+}
+
+// isOwnAddress reports whether to is the Ethereum address of the DID account.
+func isOwnAddress(account, to string) bool {
+	return strings.EqualFold(account[strings.LastIndex(account, ":")+1:], to)
 }
 
 // HandleSendHome returns an Ethereum address's refundable funds of one asset to
