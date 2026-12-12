@@ -144,7 +144,9 @@ func TestOwedHome_PlainSendHomeLeavesTheHeldOwed(t *testing.T) {
 
 // A contract's payout for the account that comes back is held and owed home,
 // never credited; the account's own withdrawal to its own address is credited
-// and refundable; a Magi sender (hive:) gets its own back.
+// and refundable when it never mined, held and owed home when it mined and
+// reverted (ETH, SENDHOME-REFUNDABLE-STRANGER-1); a Magi sender (hive:) gets
+// its own back.
 func TestOwedHome_ContractPayoutBackIsHeld(t *testing.T) {
 	_, did, addr := ohSender()
 	sdk.ResetStubState()
@@ -159,13 +161,19 @@ func TestOwedHome_ContractPayoutBackIsHeld(t *testing.T) {
 		GetBalance(constants.OwedHomeHoldAccount, "USDC").Cmp(big.NewInt(7000)) != 0 || getRefundable(did, "USDC").Sign() != 0 {
 		t.Fatalf("contract payout back: owed %s balance %s hold %s", getOwedHome(did, "USDC"), GetBalance(did, "USDC"), GetBalance(constants.OwedHomeHoldAccount, "USDC"))
 	}
-	creditWithdrawalRefund(did, addr, did, "eth", big.NewInt(2e16), true)
+	creditWithdrawalRefund(did, addr, did, "eth", big.NewInt(2e16), false)
 	if getOwedHome(did, "eth").Sign() != 0 || getRefundable(did, "eth").Cmp(big.NewInt(2e16)) != 0 || GetBalance(did, "eth").Cmp(big.NewInt(2e16)) != 0 {
-		t.Fatal("an own withdrawal back must be credited and refundable, not owed")
+		t.Fatal("an own withdrawal back that never mined must be credited and refundable, not owed")
 	}
 	creditWithdrawalRefund(rtRouter, addr, "hive:alice", "eth", big.NewInt(2e16), true)
 	if GetBalance("hive:alice", "eth").Cmp(big.NewInt(2e16)) != 0 || len(owedHomeList()) != 1 {
 		t.Fatalf("a Magi sender's payout back: balance %s list %v", GetBalance("hive:alice", "eth"), owedHomeList())
+	}
+	creditWithdrawalRefund(did, addr, did, "eth", big.NewInt(3e16), true)
+	if getOwedHome(did, "eth").Cmp(big.NewInt(3e16)) != 0 || getRefundable(did, "eth").Cmp(big.NewInt(2e16)) != 0 ||
+		GetBalance(did, "eth").Cmp(big.NewInt(2e16)) != 0 || len(owedHomeList()) != 2 {
+		t.Fatalf("an own ETH withdrawal that mined and reverted must be held and owed home: owed %s refundable %s balance %s list %v",
+			getOwedHome(did, "eth"), getRefundable(did, "eth"), GetBalance(did, "eth"), owedHomeList())
 	}
 }
 
