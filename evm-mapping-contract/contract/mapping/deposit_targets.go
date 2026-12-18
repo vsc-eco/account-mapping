@@ -96,7 +96,7 @@ func refuseVaultDestination(to, vault [20]byte, token bool) error {
 		if to == vault {
 			return errVaultDestination
 		}
-		if token && to == DepositContractAddress(vault) {
+		if token && (to == DepositContractAddress(vault) || to == DepositContractAddressV2(vault)) {
 			return errDepositContractDestination
 		}
 	}
@@ -113,7 +113,7 @@ func refuseVaultDestination(to, vault [20]byte, token bool) error {
 			if addr == to {
 				return errVaultDestination
 			}
-			if token && DepositContractAddress(addr) == to {
+			if token && (DepositContractAddress(addr) == to || DepositContractAddressV2(addr) == to) {
 				return errDepositContractDestination
 			}
 		}
@@ -151,10 +151,11 @@ func (t *depositTargetSet) isVault(a [20]byte) bool {
 	return false
 }
 
-// vaultOfDepositContract maps a MagiDeposit address to the generation it pays.
+// vaultOfDepositContract maps a MagiDeposit address, either version, to the
+// generation it pays.
 func (t *depositTargetSet) vaultOfDepositContract(dc [20]byte) ([20]byte, bool) {
 	for i := range t.gens {
-		if DepositContractAddress(t.gens[i].Address) == dc {
+		if depositContractMaxRecipient(dc, t.gens[i].Address) > 0 {
 			t.matched = t.gens[i].Address
 			return t.gens[i].Address, true
 		}

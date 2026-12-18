@@ -336,6 +336,9 @@ const (
 	// generation's MagiDeposit was proven to have code (I-28; depositAddress
 	// names a generation's MagiDeposit only once it is set).
 	DepositContractAttestedPrefix = "dca" + DirPathDelimiter
+	// DepositContractV2AttestedPrefix: dca2-{gen}, the same for the generation's
+	// MagiDepositV2 (AFFILIATE-HBD-1; depositAddressV2).
+	DepositContractV2AttestedPrefix = "dca2" + DirPathDelimiter
 
 	// VaultBookPrefix is what a SUPERSEDED generation's address holds, per asset:
 	// vb-{gen}-{asset} → wei / token units. The active generation's share is

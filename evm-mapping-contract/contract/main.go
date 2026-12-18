@@ -735,10 +735,24 @@ func depositAddress(_ *string) *string {
 	return &out
 }
 
+// depositAddressV2 is depositAddress for MagiDepositV2, whose recipient takes
+// 256 bytes (AFFILIATE-HBD-1): "" until its code is attested. depositAddress
+// keeps naming MagiDeposit, so a page that knows only v1 keeps working.
+//
+//go:wasmexport depositAddressV2
+func depositAddressV2(_ *string) *string {
+	out := ""
+	if dc, ok := mapping.ActiveDepositAddressV2(); ok {
+		out = crypto.ChecksumHex(dc)
+	}
+	return &out
+}
+
 // attestDepositContract records that a generation's MagiDeposit has code on
 // L1 (I-28), from an account proof of its CREATE2 address at a stored header:
-// {"gen":N,"block_height":H,"account_proof":"<base64 nodes>"}. Permissionless
-// (it records only what the proof shows); a second call is a no-op.
+// {"gen":N,"block_height":H,"account_proof":"<base64 nodes>"}, plus
+// "version":2 for MagiDepositV2. Permissionless (it records only what the
+// proof shows); a second call is a no-op.
 //
 //go:wasmexport attestDepositContract
 func attestDepositContract(input *string) *string {
