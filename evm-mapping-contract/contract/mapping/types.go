@@ -262,6 +262,11 @@ type DexInstruction struct {
 	// A8 (DX-H5 on BTC): the depositor's slippage floor, passed to the router
 	// unchanged; the router and the DEX enforce it.
 	MinAmountOut *string `json:"min_amount_out,omitempty"`
+	// AFFILIATE-HBD-1: the interface's fee, the depositor's own instruction
+	// (beneficiary / ref_bps, short b / r); the router takes it at the swap's
+	// HBD point and caps it.
+	Beneficiary *string `json:"beneficiary,omitempty"`
+	RefBps      *uint64 `json:"ref_bps,omitempty"`
 	// Where the router refunds a settlement that fails after the swap (an L1
 	// withdrawal whose receipt fails): the depositor, never this contract.
 	ReturnAddress *ReturnAddress `json:"return_address,omitempty"`

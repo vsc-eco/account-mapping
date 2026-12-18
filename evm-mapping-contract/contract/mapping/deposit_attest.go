@@ -32,20 +32,32 @@ import (
 var emptyCodeHash, _ = hex.DecodeString("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
 
 // AttestDepositContractParams proves generation Gen's MagiDeposit has code.
+// Version 2 is MagiDepositV2 (AFFILIATE-HBD-1); 0 or 1 is MagiDeposit.
 type AttestDepositContractParams struct {
 	Gen         uint32 `json:"gen"`
 	BlockHeight uint64 `json:"block_height"`
 	Proof       string `json:"account_proof"` // base64, concatenated state-trie nodes
+	Version     uint32 `json:"version,omitempty"`
 }
 
 func depositContractAttestedKey(gen uint32) string {
 	return constants.DepositContractAttestedPrefix + strconv.FormatUint(uint64(gen), 10)
 }
 
+func depositContractV2AttestedKey(gen uint32) string {
+	return constants.DepositContractV2AttestedPrefix + strconv.FormatUint(uint64(gen), 10)
+}
+
 // DepositContractAttested reports whether gen's MagiDeposit has been proven
 // to have code.
 func DepositContractAttested(gen uint32) bool {
 	v := sdk.StateGetObject(depositContractAttestedKey(gen))
+	return v != nil && *v != ""
+}
+
+// DepositContractV2Attested is DepositContractAttested for gen's MagiDepositV2.
+func DepositContractV2Attested(gen uint32) bool {
+	v := sdk.StateGetObject(depositContractV2AttestedKey(gen))
 	return v != nil && *v != ""
 }
 
@@ -112,24 +124,32 @@ func HandleAttestDepositContract(p *AttestDepositContractParams) (string, error)
 	if p == nil {
 		return "", ce.NewContractError(ce.ErrInput, "attestDepositContract: gen, block_height and account_proof required")
 	}
-	if DepositContractAttested(p.Gen) {
-		return "MagiDeposit of generation " + strconv.FormatUint(uint64(p.Gen), 10) + " already attested", nil
+	name, key, attested, addr := "MagiDeposit", depositContractAttestedKey(p.Gen), DepositContractAttested, DepositContractAddress
+	switch p.Version {
+	case 0, 1:
+	case 2:
+		name, key, attested, addr = "MagiDepositV2", depositContractV2AttestedKey(p.Gen), DepositContractV2Attested, DepositContractAddressV2
+	default:
+		return "", ce.NewContractError(ce.ErrInput, "attestDepositContract: version must be 1 or 2")
+	}
+	if attested(p.Gen) {
+		return name + " of generation " + strconv.FormatUint(uint64(p.Gen), 10) + " already attested", nil
 	}
 	vault, ok := genKeyAddress(p.Gen)
 	if !ok {
 		return "", ce.NewContractError(ce.ErrIntent, "generation "+strconv.FormatUint(uint64(p.Gen), 10)+" has no key address yet")
 	}
-	dc := DepositContractAddress(vault)
+	dc := addr(vault)
 	has, err := provenHasCode(p.BlockHeight, p.Proof, dc)
 	if err != nil {
 		return "", err
 	}
 	if !has {
 		return "", ce.NewContractError(ce.ErrIntent, "no code at "+crypto.ChecksumHex(dc)+" at L1 "+strconv.FormatUint(p.BlockHeight, 10)+
-			": deploy MagiDeposit for "+crypto.ChecksumHex(vault)+" first (CREATE2 proxy, salt 0)")
+			": deploy "+name+" for "+crypto.ChecksumHex(vault)+" first (CREATE2 proxy, salt 0)")
 	}
-	sdk.StateSetObject(depositContractAttestedKey(p.Gen), strconv.FormatUint(p.BlockHeight, 10))
-	return "attested MagiDeposit " + crypto.ChecksumHex(dc) + " of generation " + strconv.FormatUint(uint64(p.Gen), 10) +
+	sdk.StateSetObject(key, strconv.FormatUint(p.BlockHeight, 10))
+	return "attested " + name + " " + crypto.ChecksumHex(dc) + " of generation " + strconv.FormatUint(uint64(p.Gen), 10) +
 		" at L1 " + strconv.FormatUint(p.BlockHeight, 10), nil
 }
 
@@ -145,4 +165,18 @@ func ActiveDepositAddress() ([20]byte, bool) {
 		return [20]byte{}, false
 	}
 	return DepositContractAddress(addr), true
+}
+
+// ActiveDepositAddressV2 is ActiveDepositAddress for MagiDepositV2
+// (AFFILIATE-HBD-1).
+func ActiveDepositAddressV2() ([20]byte, bool) {
+	v, ok := ActiveVault()
+	if !ok || !DepositContractV2Attested(v.Generation) {
+		return [20]byte{}, false
+	}
+	addr, ok := GenAddress(&v)
+	if !ok {
+		return [20]byte{}, false
+	}
+	return DepositContractAddressV2(addr), true
 }

@@ -1024,7 +1024,7 @@ func parseCalldataInstructions(calldata []byte) []string {
 
 // expandInstructionKey maps a short instruction key to its long form (EXPLICIT-1
 // / D1): s=swap_to, a=asset_out, c=destination_chain, m=min_amount_out,
-// d=deposit_to. Anything else is returned unchanged.
+// d=deposit_to, b=beneficiary, r=ref_bps. Anything else is returned unchanged.
 func expandInstructionKey(instr string) string {
 	if len(instr) < 2 || instr[1] != '=' {
 		return instr
@@ -1040,6 +1040,10 @@ func expandInstructionKey(instr string) string {
 		return "min_amount_out" + instr[1:]
 	case 'd':
 		return "deposit_to" + instr[1:]
+	case 'b':
+		return "beneficiary" + instr[1:]
+	case 'r':
+		return "ref_bps" + instr[1:]
 	}
 	return instr
 }
@@ -1160,6 +1164,9 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 	explicit := false
 	var swapTo, rawSwapTo, assetOut, destChain string
 	var minAmountOut *string
+	var beneficiary *string
+	var refBps *uint64
+	feeBad := false
 	// EXPLICIT-1 (owner 12-02, THORChain): a deposit is credited only to an
 	// account the depositor's own signed instructions name (deposit_to). Every
 	// other deposit that does not end in a swap (no instruction, an unusable one,
@@ -1232,6 +1239,25 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 				minAmountOut = &v
 			}
 		}
+		// AFFILIATE-HBD-1 (owner 12-18): the interface's fee, THORChain's
+		// affiliate and Chainflip's broker fee. Passed to the router, which
+		// takes it once, at the swap's HBD point, and refuses more than 1,000
+		// bps. A fee that cannot be read leaves the swap unrun, so the deposit
+		// is owed home (THORChain refunds a memo whose affiliate is bad).
+		if len(instr) > 12 && instr[:12] == "beneficiary=" {
+			if id, ok := namedIdentity(instr[12:]); ok {
+				beneficiary = &id
+			} else {
+				feeBad = true
+			}
+		}
+		if len(instr) > 8 && instr[:8] == "ref_bps=" {
+			if v, err := strconv.ParseUint(instr[8:], 10, 16); err == nil {
+				refBps = &v
+			} else {
+				feeBad = true
+			}
+		}
 	}
 
 	// A payout on Bitcoin goes to a plain Bitcoin address (the router passes the
@@ -1253,7 +1279,7 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 	// names the target chain; nothing defaults into an internal balance).
 	// Otherwise the deposit is owed home (fallback), or credited to an explicit
 	// deposit_to.
-	if swapTo != "" && assetOut != "" && minAmountOut != nil && positiveInteger(*minAmountOut) && evmSwapSettles(destChain) {
+	if swapTo != "" && assetOut != "" && minAmountOut != nil && positiveInteger(*minAmountOut) && evmSwapSettles(destChain) && !feeBad {
 		routerIdPtr := sdk.StateGetObject(constants.RouterContractIdKey)
 		if routerIdPtr == nil || *routerIdPtr == "" {
 			return fallback()
@@ -1281,6 +1307,8 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 			Recipient:        swapTo,
 			DestinationChain: destChain,
 			MinAmountOut:     minAmountOut,
+			Beneficiary:      beneficiary,
+			RefBps:           refBps,
 			// R2: a payout that comes back after the swap is owed home to the
 			// sender's address (creditWithdrawalRefund holds it for an Ethereum
 			// identity), never credited to a deposit_to account.

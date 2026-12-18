@@ -27,7 +27,29 @@ var depositEventSig = func() [32]byte {
 // the deterministic deployment proxy, salt 0, init code = creation code ++
 // abi.encode(vault).
 func DepositContractAddress(vault [20]byte) [20]byte {
-	code, _ := hex.DecodeString(constants.DepositCreationCode)
+	return depositContractAddressFor(vault, constants.DepositCreationCode)
+}
+
+// DepositContractAddressV2 is MagiDepositV2's address for vault, the same way
+// (AFFILIATE-HBD-1).
+func DepositContractAddressV2(vault [20]byte) [20]byte {
+	return depositContractAddressFor(vault, constants.DepositCreationCodeV2)
+}
+
+// depositContractMaxRecipient is the recipient bound of the MagiDeposit version
+// at dc for vault, or 0 when dc is neither version's address.
+func depositContractMaxRecipient(dc, vault [20]byte) int64 {
+	switch dc {
+	case DepositContractAddress(vault):
+		return constants.MaxDepositRecipientLen
+	case DepositContractAddressV2(vault):
+		return constants.MaxDepositRecipientLenV2
+	}
+	return 0
+}
+
+func depositContractAddressFor(vault [20]byte, creationCode string) [20]byte {
+	code, _ := hex.DecodeString(creationCode)
 	var arg [32]byte
 	copy(arg[12:], vault[:])
 	initHash := crypto.Keccak256(append(code, arg[:]...))
@@ -63,8 +85,9 @@ func topicAddress(t [32]byte) ([20]byte, bool) {
 
 // parseDepositLog decodes l if it is a Deposit log emitted by dc, in the exact
 // ABI encoding MagiDeposit's compiler produces: data = amount, offset 0x40,
-// length, the recipient bytes zero-padded to 32.
-func parseDepositLog(l ParsedLog, dc [20]byte) (*contractDeposit, bool) {
+// length, the recipient bytes zero-padded to 32. maxRecipient is the bound of
+// the version at dc (both versions log alike).
+func parseDepositLog(l ParsedLog, dc [20]byte, maxRecipient int64) (*contractDeposit, bool) {
 	if l.Address != dc || len(l.Topics) != 3 || l.Topics[0] != depositEventSig {
 		return nil, false
 	}
@@ -75,7 +98,7 @@ func parseDepositLog(l ParsedLog, dc [20]byte) (*contractDeposit, bool) {
 	}
 	off := new(big.Int).SetBytes(l.Data[32:64])
 	n := new(big.Int).SetBytes(l.Data[64:96])
-	if off.Cmp(big.NewInt(64)) != 0 || n.Sign() <= 0 || n.Cmp(big.NewInt(constants.MaxDepositRecipientLen)) > 0 {
+	if off.Cmp(big.NewInt(64)) != 0 || n.Sign() <= 0 || n.Cmp(big.NewInt(maxRecipient)) > 0 {
 		return nil, false
 	}
 	ln := int(n.Int64())
@@ -119,10 +142,13 @@ func pairedTransfer(logs []ParsedLog, i int, d *contractDeposit, vault [20]byte)
 // credited through its Deposit log only; the plain ERC-20 path refuses it, or
 // the sender would be credited too.
 func transferPaysAContractDeposit(logs []ParsedLog, j int, vault [20]byte) bool {
-	dc := DepositContractAddress(vault)
+	dcs := [2][20]byte{DepositContractAddress(vault), DepositContractAddressV2(vault)}
+	bounds := [2]int64{constants.MaxDepositRecipientLen, constants.MaxDepositRecipientLenV2}
 	for i := j + 1; i < len(logs) && i <= j+constants.MaxDepositPairDistance; i++ {
-		if d, ok := parseDepositLog(logs[i], dc); ok && d.token != ([20]byte{}) && pairedTransfer(logs, i, d, vault) == j {
-			return true
+		for v := range dcs {
+			if d, ok := parseDepositLog(logs[i], dcs[v], bounds[v]); ok && d.token != ([20]byte{}) && pairedTransfer(logs, i, d, vault) == j {
+				return true
+			}
 		}
 	}
 	return false
@@ -174,7 +200,8 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	if !known {
 		return ce.NewContractError(ce.ErrInput, "not a Deposit log of this vault's MagiDeposit")
 	}
-	d, ok := parseDepositLog(logs[req.LogIndex], DepositContractAddress(vault))
+	dc := logs[req.LogIndex].Address
+	d, ok := parseDepositLog(logs[req.LogIndex], dc, depositContractMaxRecipient(dc, vault))
 	if !ok {
 		return ce.NewContractError(ce.ErrInput, "not a Deposit log of this vault's MagiDeposit")
 	}
