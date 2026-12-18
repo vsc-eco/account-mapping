@@ -14,8 +14,9 @@ import (
 // EXPLICIT-1 (owner 12-02, THORChain router model): a deposit from Ethereum is
 // credited, swapped or owed home ONLY by the depositor's explicit, signed
 // instructions. A swap runs inside the map (never deposit-then-swap), it must
-// name a chain it may settle on from Ethereum (HIVE, ETH, or MAGI written out,
-// never BTC), and it needs a positive min_amount_out. Everything else is owed
+// name a chain it may settle on from Ethereum (HIVE, ETH, BTC, or MAGI written
+// out; BTC to a plain Bitcoin address, btc_payout_test.go), and it needs a
+// positive min_amount_out. Everything else is owed
 // home, never credited to the sender's own Magi account.
 
 // x1Router records every router call and answers ok without pulling anything.
@@ -41,7 +42,7 @@ func TestEXPLICIT1_ASwapNeedsAChainItMaySettleOn(t *testing.T) {
 		swaps bool
 	}{
 		{"none (would settle on Magi by default)", "", false},
-		{"BTC (a failed payout would come back to a Magi balance)", "destination_chain=BTC", false},
+		{"BTC to a Hive name (a Bitcoin payout needs a Bitcoin address)", "destination_chain=BTC", false},
 		{"unknown chain", "destination_chain=SOL", false},
 		{"empty value", "destination_chain=", false},
 		{"MAGI written out", "destination_chain=MAGI", true},

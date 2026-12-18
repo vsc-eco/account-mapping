@@ -1064,17 +1064,69 @@ func positiveInteger(s string) bool {
 }
 
 // evmSwapSettles reports whether a swap paid from Ethereum may settle on chain
-// (EXPLICIT-1 / D2). It must be named: HIVE, ETH, or MAGI written out. Not BTC: a
-// BTC payout that fails after the swap goes back to the router's refundTo, the
-// MAGI return address this bridge passes (the sender's did:pkh), so it would
-// land on a Magi balance (dex-router-v2 settlementRefundTo); Altera refuses it
-// for the same reason (evmSwapDeposit.ts).
+// (EXPLICIT-1 / D2). It must be named: HIVE, ETH, BTC, or MAGI written out.
+//
+// BTC (owner 12-17: ETH/USDC on Ethereum -> BTC on Bitcoin is a core swap): a
+// payout on Bitcoin cannot come back to a Magi balance. The router pays it in
+// the same call (dex-router-v2 settleToChain: the BTC mapping's unmap, no
+// refundTo), and the BTC mapping never queues a withdrawal a contract asks for
+// (unmap_queue.go isOwnDirectWithdrawal): it builds it or refuses it, and a
+// refusal (bad or wrong-network address, under the minimum, vault busy)
+// reverts the router call, so the deposit is owed home to Ethereum like any
+// other swap that did not run.
 func evmSwapSettles(chain string) bool {
 	switch strings.ToUpper(strings.TrimSpace(chain)) {
-	case "HIVE", "ETH", "MAGI":
+	case "HIVE", "ETH", "BTC", "MAGI":
 		return true
 	}
 	return false
+}
+
+// bech32Charset and base58Alphabet are the characters a Bitcoin address may use.
+const (
+	bech32Charset  = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+	base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+)
+
+// bitcoinPayoutAddress reports whether s has the shape of a plain address on the
+// Bitcoin network that pairs with the deposit's chain: Bitcoin mainnet for
+// Ethereum mainnet (chain id 1), testnet3 otherwise. Only the shape: the BTC
+// mapping contract decodes the address and refuses another network's
+// (unmapping.go ADDR-1), and that refusal reverts the router call, so the
+// deposit is owed home. This keeps a Hive name, an 0x address or a DID from
+// being sent to Bitcoin as a payout address.
+func bitcoinPayoutAddress(s string, mainnet bool) bool {
+	hrp, legacy := "tb1", "mn2"
+	if mainnet {
+		hrp, legacy = "bc1", "13"
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, hrp) {
+		// bech32 / bech32m: one case throughout, 42 (P2WPKH) to 62 (P2WSH, P2TR)
+		// characters for the outputs Bitcoin pays today, BIP173's 90 at most.
+		if s != lower && s != strings.ToUpper(s) {
+			return false
+		}
+		if len(s) < 14 || len(s) > 90 {
+			return false
+		}
+		for _, c := range lower[len(hrp):] {
+			if !strings.ContainsRune(bech32Charset, c) {
+				return false
+			}
+		}
+		return true
+	}
+	// base58: P2PKH / P2SH, 26 to 35 characters.
+	if len(s) < 26 || len(s) > 35 || !strings.ContainsRune(legacy, rune(s[0])) {
+		return false
+	}
+	for _, c := range s {
+		if !strings.ContainsRune(base58Alphabet, c) {
+			return false
+		}
+	}
+	return true
 }
 
 // hasToReserveInstruction reports whether the depositor asked to route the whole
@@ -1106,7 +1158,7 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 	did := crypto.AddressToDID(sender)
 	dest := did
 	explicit := false
-	var swapTo, assetOut, destChain string
+	var swapTo, rawSwapTo, assetOut, destChain string
 	var minAmountOut *string
 	// EXPLICIT-1 (owner 12-02, THORChain): a deposit is credited only to an
 	// account the depositor's own signed instructions name (deposit_to). Every
@@ -1161,6 +1213,7 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 		}
 		if len(instr) >= 8 && instr[:8] == "swap_to=" {
 			swapAsked = true
+			rawSwapTo = instr[8:]
 			if id, ok := namedIdentity(instr[8:]); ok {
 				swapTo = id
 			}
@@ -1178,6 +1231,17 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 			if v, ok := slippageFloor(instr[15:]); ok {
 				minAmountOut = &v
 			}
+		}
+	}
+
+	// A payout on Bitcoin goes to a plain Bitcoin address (the router passes the
+	// recipient to the BTC mapping's unmap as is, as payoutreturn.go does for a
+	// Bitcoin sender's refund). Only that: a Magi identity (hive:, 0x, a DID)
+	// named for a Bitcoin payout leaves the swap unrun, so it is owed home.
+	if strings.EqualFold(strings.TrimSpace(destChain), "BTC") {
+		swapTo = ""
+		if bitcoinPayoutAddress(rawSwapTo, chainId == 1) {
+			swapTo = rawSwapTo
 		}
 	}
 
