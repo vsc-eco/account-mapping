@@ -97,6 +97,27 @@ func payoutTokenGas(registered uint64) uint64 {
 	return min(TokenGasLimit(registered), constants.ERC20TransferGas)
 }
 
+// expectedGasFee is payoutGasFee for units at gasTip, never above what a
+// transaction of limit units can burn under its signed cap. nil when the base
+// fee overflows it.
+func expectedGasFee(units, limit, baseFee uint64) *big.Int {
+	_, maxWei, err := signedGasFee(limit, baseFee)
+	if err != nil {
+		return nil
+	}
+	return minBig(payoutGasFee(units, baseFee, gasTip(baseFee)), maxWei)
+}
+
+// tokenWithdrawalGas is the L1 gas, in wei, an ERC-20 withdrawal pays for in the
+// token: a transfer at the expected price. For a payout that is final; a
+// person's own withdrawal gets back what the transaction does not burn of it
+// (settleWithdrawalGas). An own withdrawal used to set aside the signed maximum
+// of the whole registered limit, over three times what a transfer costs: with
+// base fees high that was most of a small withdrawal, parked on Magi.
+func tokenWithdrawalGas(registered, baseFee uint64) *big.Int {
+	return expectedGasFee(payoutTokenGas(registered), TokenGasLimit(registered), baseFee)
+}
+
 // DrainWithdrawalQueue moves up to max queued withdrawals into flight, oldest
 // first, while fewer than MaxInFlightWithdrawals are in flight. It never fails
 // the calling transaction: when it cannot issue (paused, no active TSS key or
@@ -151,7 +172,7 @@ func immediateETHFee(gas uint64, vault [20]byte) *big.Int {
 	if header == nil {
 		return nil
 	}
-	_, fee, err := safeGasFee(gas, header.BaseFeePerGas, 2, 2_000_000_000)
+	_, fee, err := signedGasFee(gas, header.BaseFeePerGas)
 	if err != nil {
 		return nil
 	}
@@ -166,11 +187,7 @@ func payoutETHFee(gas uint64, vault [20]byte) *big.Int {
 	if header == nil {
 		return nil
 	}
-	_, maxWei, err := safeGasFee(gas, header.BaseFeePerGas, 2, 2_000_000_000)
-	if err != nil {
-		return nil
-	}
-	return minBig(payoutGasFee(gas, header.BaseFeePerGas, 2_000_000_000), maxWei)
+	return expectedGasFee(gas, gas, header.BaseFeePerGas)
 }
 
 // PayoutGasFee is what a payout of asset ("eth" or a registered token's
@@ -178,34 +195,37 @@ func payoutETHFee(gas uint64, vault [20]byte) *big.Int {
 // wallet shows as the network fee of a swap paid out on Ethereum (getInfo
 // "fees"). An ETH payout is priced at gasLimit, the per-payout gas_limit the
 // wallet will send (0: the bridge's default, what a payout without one uses).
-// nil without a fresh L1 header (a payout is refused then), for an unknown
-// asset, or for a gas_limit a payout may not ask for.
-func PayoutGasFee(asset string, gasLimit uint64) *big.Int {
+// stale says the newest L1 header is too old to issue on: the payout waits for
+// the next one and is priced from that, so the fee is an estimate. nil without
+// any header, for an unknown asset, or for a gas_limit a payout may not ask for.
+//
+// gasWei is the same fee in wei, the unit max_fee is in: a wallet that shows the
+// fee in the token sets the limit from it.
+func PayoutGasFee(asset string, gasLimit uint64) (fee, gasWei *big.Int, stale bool) {
 	header, err := pricingHeader()
 	if err != nil {
-		return nil
+		if header = blocklist.GetHeader(blocklist.GetLastHeight()); header == nil {
+			return nil, nil, false
+		}
+		stale = true
 	}
 	if asset == constants.NativeAsset {
 		gas, gerr := ethGasLimit(gasLimit)
 		if gerr != nil || gas > constants.MaxPayoutGasLimit && gasLimit != 0 {
-			return nil
+			return nil, nil, false
 		}
-		_, maxWei, ferr := safeGasFee(gas, header.BaseFeePerGas, 2, 2_000_000_000)
-		if ferr != nil {
-			return nil
-		}
-		return minBig(payoutGasFee(gas, header.BaseFeePerGas, 2_000_000_000), maxWei)
+		fee = expectedGasFee(gas, gas, header.BaseFeePerGas)
+		return fee, fee, stale
 	}
 	info, _ := TokenBySymbol(asset)
 	if info == nil {
-		return nil
+		return nil, nil, false
 	}
-	_, maxWei, ferr := safeGasFee(TokenGasLimit(info.GasLimit), header.BaseFeePerGas, 2, 2_000_000_000)
-	if ferr != nil {
-		return nil
+	gasWei = tokenWithdrawalGas(info.GasLimit, header.BaseFeePerGas)
+	if gasWei == nil {
+		return nil, nil, false
 	}
-	gasWei := minBig(payoutGasFee(payoutTokenGas(info.GasLimit), header.BaseFeePerGas, 2_000_000_000), maxWei)
-	return tokenGasFee(asset, gasWei, info.MinWithdrawal)
+	return tokenGasFee(asset, gasWei, info.MinWithdrawal), gasWei, stale
 }
 
 // isPayout reports whether a withdrawal is a payout (see
@@ -219,6 +239,31 @@ func PayoutGasFee(asset string, gasLimit uint64) *big.Int {
 // not make that account's withdrawal its own payout.
 func isPayout(env sdk.Env, home string, owedHome bool) bool {
 	return owedHome || home == constants.PayoutReturnHoldAccount || (home == "" && strings.HasPrefix(env.Caller.String(), "contract:"))
+}
+
+// overUnstatedLimit reports whether a payout that names no max_fee would lose
+// more than half of its amount to gas. Whoever asked for it never saw that fee
+// (an old client, a swap that began as a deposit and is paid out an hour
+// later), so it is refused, which returns it to its sender at once, instead of
+// paid. Half is the BTC mapping contract's ceiling for a fee nobody approved
+// (V5-4). A max_fee is the caller's own limit and is all that counts then.
+//
+// Not for value already on its way back (what is owed home, a held return
+// released to Ethereum): it has no sender to return to and would wait for
+// cheaper gas instead. It goes out at once less its gas, as a THORChain refund
+// does.
+func overUnstatedLimit(q *QueuedWithdrawal, fee *big.Int) bool {
+	return q.Payout && q.MaxFee == nil && q.From != constants.OwedHomeHoldAccount && q.From != constants.PayoutReturnHoldAccount &&
+		new(big.Int).Lsh(fee, 1).Cmp(q.Amount) > 0
+}
+
+// limitLeft is what a payout's max_fee leaves for sending it again after fee:
+// the limit is for the payout, not for each try. nil when none was given.
+func limitLeft(q *QueuedWithdrawal, fee *big.Int) *big.Int {
+	if !q.Payout || q.MaxFee == nil {
+		return nil
+	}
+	return new(big.Int).Sub(q.MaxFee, minBig(fee, q.MaxFee))
 }
 
 // scaleReturnMin is q's ReturnMin for a refund of sent (what the L1 transaction
@@ -324,7 +369,7 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 	if err != nil || toAddr == ([20]byte{}) {
 		return queueRefund, "bad recipient" // validated at request time; unreachable
 	}
-	const gasTipCap = uint64(2_000_000_000) // 2 gwei, as before
+	gasTipCap := gasTip(header.BaseFeePerGas)
 	nonce := GetPendingNonce()
 	ps := PendingSpend{
 		Nonce:        nonce,
@@ -343,7 +388,7 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 	userCost := new(big.Int)
 	if q.Asset == constants.NativeAsset {
 		gas := ETHGasLimit(q.GasLimit)
-		gasFeeCap, maxWei, ferr := safeGasFee(gas, header.BaseFeePerGas, 2, gasTipCap)
+		gasFeeCap, maxWei, ferr := signedGasFee(gas, header.BaseFeePerGas)
 		if ferr != nil {
 			return queueWait, ""
 		}
@@ -354,7 +399,7 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 		feeWei := maxWei
 		reserveGap := new(big.Int)
 		if q.Payout {
-			feeWei = minBig(payoutGasFee(gas, header.BaseFeePerGas, gasTipCap), maxWei)
+			feeWei = expectedGasFee(gas, gas, header.BaseFeePerGas)
 			reserveGap.Sub(maxWei, feeWei)
 			reserve := getGasReserve()
 			if reserveGap.Sign() > 0 && (reserve.Cmp(big.NewInt(constants.MinGasReserve)) < 0 || reserve.Cmp(reserveGap) < 0) {
@@ -395,6 +440,9 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 			if l1Value.Sign() <= 0 {
 				return cannot("fee " + feeWei.String() + " not below the amount")
 			}
+			if overUnstatedLimit(q, feeWei) {
+				return cannot("fee " + feeWei.String() + " above half the amount, and no max_fee allows it")
+			}
 		}
 		// Before anything is credited: a wait leaves the entry as it was. The
 		// active generation sends the value and can burn up to the signed
@@ -428,6 +476,7 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 		noteSignedFee(&ps, gas, gasFeeCap, true) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
 		ps.Amount = l1Value                      // the L1 tx value: returns to the vault on revert
 		ps.ReturnMin = scaleReturnMin(q, l1Value)
+		ps.MaxFee = limitLeft(q, feeWei)
 		ps.GasCost = feeWei // prepaid by the caller
 		if q.Payout {
 			// The reserve fronts the rest of the signed maximum, and settles all
@@ -448,17 +497,14 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 		if terr != nil {
 			return queueRefund, "bad token" // validated at request time; unreachable
 		}
-		gasFeeCap, gasCost, ferr := safeGasFee(TokenGasLimit(q.GasLimit), header.BaseFeePerGas, 2, gasTipCap)
+		gasFeeCap, gasCost, ferr := signedGasFee(TokenGasLimit(q.GasLimit), header.BaseFeePerGas)
 		if ferr != nil {
 			return queueWait, ""
 		}
-		// userGas is the gas the withdrawal pays for in the token: the signed
-		// maximum (the unused part refunded at settlement), or for a payout an
-		// ERC-20 transfer at the expected price, never refunded.
-		userGas := gasCost
-		if q.Payout {
-			userGas = minBig(payoutGasFee(payoutTokenGas(q.GasLimit), header.BaseFeePerGas, gasTipCap), gasCost)
-		}
+		// userGas is the gas the withdrawal pays for in the token: a transfer at
+		// the expected price. The reserve fronts the rest of the signed maximum
+		// and gets it back at settlement.
+		userGas := tokenWithdrawalGas(q.GasLimit, header.BaseFeePerGas)
 		if q.MaxFee != nil && userGas.Cmp(q.MaxFee) > 0 {
 			return cannot("gas " + userGas.String() + " above the max_fee " + q.MaxFee.String())
 		}
@@ -481,6 +527,9 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 			if gasFee.Cmp(send) >= 0 {
 				return cannot("gas fee " + gasFee.String() + " " + q.Asset + " not below the amount")
 			}
+			if overUnstatedLimit(q, gasFee) {
+				return cannot("gas fee " + gasFee.String() + " " + q.Asset + " above half the amount, and no max_fee allows it")
+			}
 			send.Sub(send, gasFee)
 		}
 		deductGasReserve(gasCost)
@@ -494,9 +543,10 @@ func issueQueued(q *QueuedWithdrawal, vault [20]byte, chainId uint64, header *bl
 		noteSignedFee(&ps, TokenGasLimit(q.GasLimit), gasFeeCap, true) // EVM-THEFT-FEE-SUBSTITUTION-BLIND-1
 		ps.Amount = send
 		ps.ReturnMin = scaleReturnMin(q, send)
+		ps.MaxFee = limitLeft(q, userGas)
 		ps.GasCost = gasCost
 		if gasFee != nil && gasFee.Sign() > 0 && !q.Payout {
-			setSpendTokenGasFee(nonce, gasFee) // EVM-FEE-1: refunded pro rata at settlement
+			setSpendTokenGasFee(nonce, gasFee, userGas) // EVM-FEE-1: the unused part is refunded at settlement
 		}
 		ps.RevertFee = q.RevertFee
 		ps.GasLimit = q.GasLimit

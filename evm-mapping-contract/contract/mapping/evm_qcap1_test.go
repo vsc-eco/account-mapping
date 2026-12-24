@@ -197,7 +197,7 @@ func TestEVMQCAP1_ContractWithdrawalWaitsThroughAFeeRise(t *testing.T) {
 		t.Fatalf("issued %d, queue %d; want it sent at the new price", n, QueueLen())
 	}
 	ps := GetPendingSpend(0)
-	if fee := payoutGasFee(constants.ETHTransferGas, 1_500_000_000, 2_000_000_000); new(big.Int).Sub(big.NewInt(1e18), ps.Amount).Cmp(fee) != 0 {
+	if fee := payoutGasFee(constants.ETHTransferGas, 1_500_000_000, poTip); new(big.Int).Sub(big.NewInt(1e18), ps.Amount).Cmp(fee) != 0 {
 		t.Fatalf("sent %s, want 1 ETH less the payout fee at 1.5 gwei (%s)", ps.Amount, fee)
 	}
 	if GetBalance("hive:alice", "eth").Cmp(aliceStart) != 0 {

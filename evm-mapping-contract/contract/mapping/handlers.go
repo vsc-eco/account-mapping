@@ -488,7 +488,20 @@ func failFastOverCap(gasUnits uint64, cap *big.Int) error {
 	if err != nil {
 		return nil
 	}
-	if _, fee, ferr := safeGasFee(gasUnits, header.BaseFeePerGas, 2, 2_000_000_000); ferr == nil && fee.Cmp(cap) > 0 {
+	if _, fee, ferr := signedGasFee(gasUnits, header.BaseFeePerGas); ferr == nil && fee.Cmp(cap) > 0 {
+		return ce.NewContractError(ce.ErrInput, "fee exceeds max_fee")
+	}
+	return nil
+}
+
+// failFastOverTokenCap is failFastOverCap for an ERC-20 withdrawal, which is
+// charged a transfer at the expected price (tokenWithdrawalGas).
+func failFastOverTokenCap(registered uint64, cap *big.Int) error {
+	header, err := pricingHeader()
+	if err != nil {
+		return nil
+	}
+	if fee := tokenWithdrawalGas(registered, header.BaseFeePerGas); fee != nil && fee.Cmp(cap) > 0 {
 		return ce.NewContractError(ce.ErrInput, "fee exceeds max_fee")
 	}
 	return nil
@@ -581,7 +594,7 @@ func unmapERC20(params *TransferParams, vaultAddress [20]byte, chainId uint64, h
 	}
 	// A payout's gas is checked against max_fee when it is issued, in this call.
 	if maxFee != nil && !payout {
-		if err := failFastOverCap(TokenGasLimit(tokenInfo.GasLimit), maxFee); err != nil {
+		if err := failFastOverTokenCap(tokenInfo.GasLimit, maxFee); err != nil {
 			return "", err
 		}
 	}
@@ -664,12 +677,11 @@ func logUnmap(ps PendingSpend, debited *big.Int, gasFromUser bool) {
 // cover (utxo-mapping unmapping.go, HandleRedriveUnmap). Before, a shortfall
 // was only logged (gasdebt) and the version was signed anyway.
 func chargeResignGas(ps *PendingSpend, gasUnits, feeCap uint64) error {
-	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(gasUnits), new(big.Int).SetUint64(feeCap))
+	extra := resignExtra(ps, gasUnits, feeCap)
 	prepaid := new(big.Int)
 	if ps.GasCost != nil {
 		prepaid.Set(ps.GasCost)
 	}
-	extra := new(big.Int).Sub(maxFee, prepaid)
 	if reserve := getGasReserve(); extra.Cmp(reserve) > 0 {
 		return ce.NewContractError(ce.ErrBalance, "the gas reserve holds "+reserve.String()+
 			" wei, less than the "+extra.String()+" wei this re-signed version could burn beyond what the withdrawal prepaid: "+
@@ -687,6 +699,63 @@ func chargeResignGas(ps *PendingSpend, gasUnits, feeCap uint64) error {
 	ps.GasCost = prepaid.Add(prepaid, extra)
 	addSpendReserveExtra(ps.Nonce, extra) // EVM-FEE-1: the reserve's share of the prepaid gas
 	return nil
+}
+
+// resignFees is the tip and fee cap a withdrawal is re-signed at with a gas
+// limit of gasUnits (replaceWithdrawal, rollWithdrawal): 3 x base fee + 4 gwei,
+// and at least 10% above both fees of the version signed last. A node that holds
+// a transaction drops another one at the same nonce unless both fees are 10%
+// higher (go-ethereum PriceBump), so a second re-sign at an unchanged base fee
+// used to reach nobody; a sweep's re-drive already steps this way
+// (redriveSweepAt).
+//
+// The 10% steps end where they stop helping: past MaxResignGasTip that
+// transaction is not stuck on its fee, and with a gas reserve that cannot front
+// the higher cap the re-sign must still be possible. Both then give the plain
+// price, which reaches the nodes that do not hold the last version (it was never
+// signed, or they dropped it).
+func resignFees(ps *PendingSpend, gasUnits, baseFee uint64) (tip, feeCap uint64, err error) {
+	tip = constants.ResignGasTip
+	feeCap, _, err = safeGasFee(0, baseFee, constants.ResignBaseFeeMultiple, tip)
+	if err != nil {
+		return 0, 0, err
+	}
+	lastTip, lastCap := signedFees(ps)
+	stepTip := max(tip, lastTip+lastTip/10+1)
+	stepCap := max(feeCap, lastCap+lastCap/10+1)
+	if stepTip > constants.MaxResignGasTip || stepCap <= lastCap || resignExtra(ps, gasUnits, stepCap).Cmp(getGasReserve()) > 0 {
+		return tip, feeCap, nil
+	}
+	return stepTip, stepCap, nil
+}
+
+// resignExtra is what a version of gasUnits at feeCap can burn beyond what ps
+// prepaid; negative when it prepaid more.
+func resignExtra(ps *PendingSpend, gasUnits, feeCap uint64) *big.Int {
+	extra := new(big.Int).Mul(new(big.Int).SetUint64(gasUnits), new(big.Int).SetUint64(feeCap))
+	if ps.GasCost != nil {
+		extra.Sub(extra, ps.GasCost)
+	}
+	return extra
+}
+
+// signedFees reads the tip and fee cap of the version of ps signed last, an
+// unsigned EIP-1559 transaction the bridge built (0, 0 when unreadable).
+func signedFees(ps *PendingSpend) (tip, feeCap uint64) {
+	raw, err := hex.DecodeString(ps.UnsignedTxHex)
+	if err != nil || len(raw) < 2 || raw[0] != 2 {
+		return 0, 0
+	}
+	items, err := rlp.DecodeList(raw[1:])
+	if err != nil || len(items) != 9 {
+		return 0, 0
+	}
+	t, terr := items[2].AsUint64Checked()
+	c, cerr := items[3].AsUint64Checked()
+	if terr != nil || cerr != nil {
+		return 0, 0
+	}
+	return t, c
 }
 
 // errRefundWhilePaused: A04, as THORChain's chain halt stops the value path. A
@@ -1024,7 +1093,8 @@ func parseCalldataInstructions(calldata []byte) []string {
 
 // expandInstructionKey maps a short instruction key to its long form (EXPLICIT-1
 // / D1): s=swap_to, a=asset_out, c=destination_chain, m=min_amount_out,
-// d=deposit_to, b=beneficiary, r=ref_bps. Anything else is returned unchanged.
+// d=deposit_to, b=beneficiary, r=ref_bps, f=max_fee. Anything else is returned
+// unchanged.
 func expandInstructionKey(instr string) string {
 	if len(instr) < 2 || instr[1] != '=' {
 		return instr
@@ -1044,6 +1114,8 @@ func expandInstructionKey(instr string) string {
 		return "beneficiary" + instr[1:]
 	case 'r':
 		return "ref_bps" + instr[1:]
+	case 'f':
+		return "max_fee" + instr[1:]
 	}
 	return instr
 }
@@ -1166,6 +1238,7 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 	var minAmountOut *string
 	var beneficiary *string
 	var refBps *uint64
+	var maxFee *int64
 	feeBad := false
 	// EXPLICIT-1 (owner 12-02, THORChain): a deposit is credited only to an
 	// account the depositor's own signed instructions name (deposit_to). Every
@@ -1258,6 +1331,15 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 				feeBad = true
 			}
 		}
+		// The payout's fee limit. One that cannot be read leaves the swap unrun
+		// as well: it must not run without the limit its depositor asked for.
+		if strings.HasPrefix(instr, "max_fee=") {
+			if v, err := strconv.ParseInt(instr[8:], 10, 64); err == nil && v > 0 {
+				maxFee = &v
+			} else {
+				feeBad = true
+			}
+		}
 	}
 
 	// A payout on Bitcoin goes to a plain Bitcoin address (the router passes the
@@ -1309,6 +1391,7 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 			MinAmountOut:     minAmountOut,
 			Beneficiary:      beneficiary,
 			RefBps:           refBps,
+			MaxFee:           maxFee,
 			// R2: a payout that comes back after the swap is owed home to the
 			// sender's address (creditWithdrawalRefund holds it for an Ethereum
 			// identity), never credited to a deposit_to account.
@@ -1857,7 +1940,7 @@ func unmapFrom(params *TransferParams, vaultAddress [20]byte, chainId uint64, st
 			return merr
 		}
 		if maxFee != nil && !q.Payout {
-			if ferr := failFastOverCap(TokenGasLimit(tokenInfo.GasLimit), maxFee); ferr != nil {
+			if ferr := failFastOverTokenCap(tokenInfo.GasLimit, maxFee); ferr != nil {
 				return ferr
 			}
 		}
@@ -2056,12 +2139,15 @@ func HandleReplaceWithdrawal(vaultAddress [20]byte, chainId uint64) error {
 	// helper used in HandleUnmapETH / HandleUnmapERC20 / HandleUnmapFrom.
 	// Dormant after H2 closed the oracle-fed-header surface, but the
 	// arithmetic should still be bounded for defense-in-depth.
-	gasTipCap := uint64(4_000_000_000) // doubled
-	// review2 HIGH #16: replaceWithdrawal re-prices at 3x base fee. Route the
-	// cap through the checked helper so an extreme base fee can't wrap uint64
-	// into a tiny gasFeeCap and sign an under-priced replacement. gasUnits=0:
-	// no fee is charged here — the reserve was deducted at the original unmap.
-	gasFeeCap, _, feeErr := safeGasFee(0, header.BaseFeePerGas, 3, gasTipCap)
+	// review2 HIGH #16: replaceWithdrawal re-prices at 3x base fee. The cap goes
+	// through the checked helper (resignFees) so an extreme base fee can't wrap
+	// uint64 into a tiny gasFeeCap and sign an under-priced replacement. No fee
+	// is charged here — the reserve was deducted at the original unmap.
+	gasUnits := ETHGasLimit(ps.GasLimit)
+	if ps.Asset != constants.NativeAsset {
+		gasUnits = TokenGasLimit(ps.GasLimit)
+	}
+	gasTipCap, gasFeeCap, feeErr := resignFees(ps, gasUnits, header.BaseFeePerGas)
 	if feeErr != nil {
 		return ce.NewContractError(ce.ErrArithmetic, "gas fee cap overflow", "replaceWithdrawal")
 	}
@@ -2089,10 +2175,6 @@ func HandleReplaceWithdrawal(vaultAddress [20]byte, chainId uint64) error {
 	// request silently), and the replacement would then stand unsigned.
 	if err := requireSpendKey(ps); err != nil {
 		return err
-	}
-	gasUnits := ETHGasLimit(ps.GasLimit)
-	if ps.Asset != constants.NativeAsset {
-		gasUnits = TokenGasLimit(ps.GasLimit)
 	}
 	if err := chargeResignGas(ps, gasUnits, gasFeeCap); err != nil {
 		return err
@@ -2427,8 +2509,7 @@ func HandleRollWithdrawal(nonce uint64, vaultAddress [20]byte, chainId uint64) e
 	if err != nil {
 		return err
 	}
-	gasTipCap := uint64(4_000_000_000)
-	gasFeeCap, _, feeErr := safeGasFee(0, header.BaseFeePerGas, 3, gasTipCap)
+	gasTipCap, gasFeeCap, feeErr := resignFees(ps, constants.ETHTransferGas, header.BaseFeePerGas)
 	if feeErr != nil {
 		return ce.NewContractError(ce.ErrArithmetic, "gas fee cap overflow", "rollWithdrawal")
 	}

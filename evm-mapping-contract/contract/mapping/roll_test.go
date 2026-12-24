@@ -371,6 +371,18 @@ func TestA24_ResignsNeedAnActiveKeyAndProvenDropsSignNothing(t *testing.T) {
 	}
 }
 
+// prepaidAt4Gwei makes ps a 21,000-gas ETH withdrawal signed at a 4 gwei fee cap
+// (2 x the 1 gwei base fee + 2 gwei) and prepaid at it, as issueQueued leaves it.
+func prepaidAt4Gwei(t *testing.T, ps *PendingSpend) {
+	t.Helper()
+	to, err := crypto.HexToAddress(ps.To)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps.UnsignedTxHex = hex.EncodeToString(BuildETHWithdrawalTx(1, ps.Nonce, constants.MinGasTip, 4_000_000_000, to, ps.Amount))
+	ps.GasCost = big.NewInt(84_000_000_000_000)
+}
+
 // A14: a replacement or a roll may burn more L1 gas than the withdrawal
 // prepaid; the extra comes from the gas reserve (and the custody) when it is
 // signed, never more than once per price, and a version the reserve cannot
@@ -381,7 +393,7 @@ func TestA14_ResignGasIsBooked(t *testing.T) {
 	sdk.StateSetObject(constants.GasReserveKey, "1000000000000000") // 0.001 ETH
 	SetSupply("eth", Supply{Active: wei("1000000000000000"), User: new(big.Int), Fee: new(big.Int)})
 	ps := GetPendingSpend(0)
-	ps.GasCost = big.NewInt(84_000_000_000_000) // 21,000 gas at 4 gwei, prepaid
+	prepaidAt4Gwei(t, ps)
 	StorePendingSpend(*ps)
 	if err := HandleReplaceWithdrawal([20]byte{}, 1); err != nil {
 		t.Fatal(err)
@@ -396,7 +408,8 @@ func TestA14_ResignGasIsBooked(t *testing.T) {
 	if got := GetPendingSpend(0).GasCost; got.Cmp(big.NewInt(147_000_000_000_000)) != 0 {
 		t.Fatalf("prepaid %s, want 147e12", got)
 	}
-	// The roll at the same price can burn no more: nothing more is booked.
+	// The roll at the same base fee steps both fees 10% (resignFees), or no node
+	// holding the replacement would take it: 7.7 gwei + 1 wei, 0.7 more.
 	w.last = 100 + constants.WithdrawalRollWindow
 	w.header(w.last, [32]byte{}, [32]byte{})
 	w.l2 += constants.ReplaceWithdrawalCooldown
@@ -404,8 +417,8 @@ func TestA14_ResignGasIsBooked(t *testing.T) {
 	if err := w.roll(); err != nil {
 		t.Fatal(err)
 	}
-	if got := getGasReserve(); got.Cmp(wei("937000000000000")) != 0 {
-		t.Fatalf("reserve %s after a roll at the same price", got)
+	if got := getGasReserve(); got.Cmp(wei("922299999979000")) != 0 {
+		t.Fatalf("reserve %s after a roll one step up, want 937e12 - 21,000 x (0.7 gwei + 1 wei)", got)
 	}
 
 	// A short reserve: the roll is refused and the reserve is untouched

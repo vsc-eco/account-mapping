@@ -514,6 +514,24 @@ func proveCustody(input *string) *string {
 	return &out
 }
 
+// updateTokenRate moves a token's price (units per 1 ETH) to what the pool
+// named by setTokenRateFeed holds at a stored header (TOKEN-RATE-1), in two
+// calls: {"symbol":"usdc","account":{"block_height":H,"account_proof":"<base64
+// nodes>"}}, then {"symbol":"usdc","block_height":H,"storage_proof":"<base64
+// nodes>"} (or both proofs in one call when they fit). Permissionless: the
+// proofs decide.
+//
+//go:wasmexport updateTokenRate
+func updateTokenRate(input *string) *string {
+	var params mapping.UpdateTokenRateParams
+	unmarshalParams(input, &params)
+	out, err := mapping.HandleUpdateTokenRate(&params)
+	if err != nil {
+		ce.CustomAbort(err)
+	}
+	return &out
+}
+
 // proveTokenRoot / proveTokenCustody (C2 for tokens): anyone proves a
 // registered token's storage root at a stored header, then each fund-holding
 // generation's balance against it; the complete set compared with the token's
@@ -808,11 +826,18 @@ func getInfo(input *string) *string {
 			if rec != nil {
 				rec["proof_fee"] = mapping.ProofFee(q.Symbol).String()
 				if q.Fees {
-					// "" when a payout cannot be priced now (no fresh L1
-					// header): it would be refused.
+					// Without a fresh L1 header a payout waits for one and is
+					// priced then: the fee is told from the newest header there
+					// is, marked "stale", so a wallet can still say about what
+					// it costs. "" when it cannot be priced at all. payout_gas_wei
+					// is the same fee in wei, what max_fee is given in.
 					rec["payout_gas_fee"] = ""
-					if f := mapping.PayoutGasFee(q.Symbol, q.GasLimit); f != nil {
+					if f, wei, stale := mapping.PayoutGasFee(q.Symbol, q.GasLimit); f != nil {
 						rec["payout_gas_fee"] = f.String()
+						rec["payout_gas_wei"] = wei.String()
+						if stale {
+							rec["stale"] = "1"
+						}
 					}
 				}
 				if b, err := json.Marshal(rec); err == nil {
@@ -1172,6 +1197,9 @@ func dispatchAdmin(action string, payload []byte) {
 		if fee.Cmp(mapping.MaxProofFee(floor)) > 0 {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setProofFee: amount above half the asset's minimum deposit"))
 		}
+		if mapping.HasTokenRateFeed(p.Asset) {
+			ce.CustomAbort(ce.NewContractError(ce.ErrIntent, "setProofFee: "+p.Asset+" follows the eth proving fee at its proven rate (setTokenRateFeed): set eth's, or remove the feed"))
+		}
 		mapping.SetProofFee(p.Asset, fee)
 
 	case "setTokenGasRate":
@@ -1191,6 +1219,9 @@ func dispatchAdmin(action string, payload []byte) {
 		}
 		if p.Symbol == "" || p.Symbol == "eth" || mapping.ProofFeeFloor(p.Symbol) == nil {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setTokenGasRate: not a registered token: "+p.Symbol))
+		}
+		if mapping.HasTokenRateFeed(p.Symbol) {
+			ce.CustomAbort(ce.NewContractError(ce.ErrIntent, "setTokenGasRate: "+p.Symbol+"'s rate is proven from its price feed (setTokenRateFeed): remove the feed to set it by hand"))
 		}
 		mapping.SetTokenGasRate(p.Symbol, rate)
 
@@ -1284,6 +1315,17 @@ func dispatchAdmin(action string, payload []byte) {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setMaxWithdrawPerBlock: unknown asset "+p.Asset))
 		}
 		mapping.SetMaxWithdrawPerBlock(p.Asset, v)
+
+	case "setTokenRateFeed":
+		// TOKEN-RATE-1: the Uniswap v3 pool a token's price in ETH is proven
+		// from {symbol, pool, slot, eth_is_token0}; an empty pool removes it.
+		var p mapping.SetTokenRateFeedParams
+		if err := json.Unmarshal(payload, &p); err != nil {
+			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setTokenRateFeed: payload {symbol, pool, slot, eth_is_token0}"))
+		}
+		if err := mapping.SetTokenRateFeed(&p); err != nil {
+			ce.CustomAbort(err)
+		}
 
 	case "setTokenCustody":
 		// C2 for tokens: where a registered token keeps a holder's balance

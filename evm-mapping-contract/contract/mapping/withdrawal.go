@@ -169,6 +169,9 @@ type PendingSpend struct {
 	// again (Attempt counts its earlier sends).
 	Payout  bool  `json:"payout,omitempty"`
 	Attempt uint8 `json:"attempt,omitempty"`
+	// MaxFee is what is left of a payout's max_fee after this send, the limit
+	// of sending it again (resendPayout). Absent: the caller gave none.
+	MaxFee *big.Int `json:"max_fee,omitempty"`
 }
 
 func StorePendingSpend(ps PendingSpend) {

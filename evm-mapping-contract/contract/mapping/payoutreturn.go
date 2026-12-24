@@ -367,6 +367,9 @@ func resendPayout(ps *PendingSpend, chainId uint64) bool {
 	if ps.ReturnMin != nil {
 		q.ReturnMin = new(big.Int).Set(ps.ReturnMin)
 	}
+	if ps.MaxFee != nil {
+		q.MaxFee = new(big.Int).Set(ps.MaxFee)
+	}
 	// First: the value is still in the vault it was to leave from (a retiring
 	// generation's book holds it again), so the issue check below sees what the
 	// active vault really holds.
