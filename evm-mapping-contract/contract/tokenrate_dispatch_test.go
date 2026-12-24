@@ -93,6 +93,7 @@ func TestGetInfo_StaleFeeIsMarked(t *testing.T) {
 	defer sdk.ResetStubState()
 	read := func(ts string) (r struct {
 		Fee   string `json:"payout_gas_fee"`
+		Wei   string `json:"payout_gas_wei"`
 		Stale string `json:"stale"`
 	}) {
 		sdk.StubSetEnvJSON(`{"contract.id":"contract:test","msg.caller":"hive:a","msg.sender":"hive:a","block.timestamp":"` + ts + `"}`)
@@ -103,14 +104,14 @@ func TestGetInfo_StaleFeeIsMarked(t *testing.T) {
 		return
 	}
 	want := new(big.Int).Mul(big.NewInt(25_200), big.NewInt(2_000_000_000)).String()
-	if r := read("2026-09-21T14:14:00"); r.Fee != want || r.Stale != "" { // 1,790,000,000 is 14:13:20
+	if r := read("2026-09-21T14:14:00"); r.Fee != want || r.Wei != want || r.Stale != "" { // 1,790,000,000 is 14:13:20
 		t.Fatalf("fresh: %+v", r)
 	}
-	if r := read("2026-09-22T14:14:00"); r.Fee != want || r.Stale != "1" {
+	if r := read("2026-09-22T14:14:00"); r.Fee != want || r.Wei != want || r.Stale != "1" {
 		t.Fatalf("a day old: %+v", r)
 	}
 	have = false
-	if r := read("2026-09-21T14:14:00"); r.Fee != "" || r.Stale != "" {
+	if r := read("2026-09-21T14:14:00"); r.Fee != "" || r.Wei != "" || r.Stale != "" {
 		t.Fatalf("no header: %+v", r)
 	}
 }

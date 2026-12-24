@@ -198,30 +198,34 @@ func payoutETHFee(gas uint64, vault [20]byte) *big.Int {
 // stale says the newest L1 header is too old to issue on: the payout waits for
 // the next one and is priced from that, so the fee is an estimate. nil without
 // any header, for an unknown asset, or for a gas_limit a payout may not ask for.
-func PayoutGasFee(asset string, gasLimit uint64) (fee *big.Int, stale bool) {
+//
+// gasWei is the same fee in wei, the unit max_fee is in: a wallet that shows the
+// fee in the token sets the limit from it.
+func PayoutGasFee(asset string, gasLimit uint64) (fee, gasWei *big.Int, stale bool) {
 	header, err := pricingHeader()
 	if err != nil {
 		if header = blocklist.GetHeader(blocklist.GetLastHeight()); header == nil {
-			return nil, false
+			return nil, nil, false
 		}
 		stale = true
 	}
 	if asset == constants.NativeAsset {
 		gas, gerr := ethGasLimit(gasLimit)
 		if gerr != nil || gas > constants.MaxPayoutGasLimit && gasLimit != 0 {
-			return nil, false
+			return nil, nil, false
 		}
-		return expectedGasFee(gas, gas, header.BaseFeePerGas), stale
+		fee = expectedGasFee(gas, gas, header.BaseFeePerGas)
+		return fee, fee, stale
 	}
 	info, _ := TokenBySymbol(asset)
 	if info == nil {
-		return nil, false
+		return nil, nil, false
 	}
-	gasWei := tokenWithdrawalGas(info.GasLimit, header.BaseFeePerGas)
+	gasWei = tokenWithdrawalGas(info.GasLimit, header.BaseFeePerGas)
 	if gasWei == nil {
-		return nil, false
+		return nil, nil, false
 	}
-	return tokenGasFee(asset, gasWei, info.MinWithdrawal), stale
+	return tokenGasFee(asset, gasWei, info.MinWithdrawal), gasWei, stale
 }
 
 // isPayout reports whether a withdrawal is a payout (see

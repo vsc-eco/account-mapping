@@ -829,10 +829,12 @@ func getInfo(input *string) *string {
 					// Without a fresh L1 header a payout waits for one and is
 					// priced then: the fee is told from the newest header there
 					// is, marked "stale", so a wallet can still say about what
-					// it costs. "" when it cannot be priced at all.
+					// it costs. "" when it cannot be priced at all. payout_gas_wei
+					// is the same fee in wei, what max_fee is given in.
 					rec["payout_gas_fee"] = ""
-					if f, stale := mapping.PayoutGasFee(q.Symbol, q.GasLimit); f != nil {
+					if f, wei, stale := mapping.PayoutGasFee(q.Symbol, q.GasLimit); f != nil {
 						rec["payout_gas_fee"] = f.String()
+						rec["payout_gas_wei"] = wei.String()
 						if stale {
 							rec["stale"] = "1"
 						}

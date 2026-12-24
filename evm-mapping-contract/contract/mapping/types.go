@@ -267,6 +267,11 @@ type DexInstruction struct {
 	// HBD point and caps it.
 	Beneficiary *string `json:"beneficiary,omitempty"`
 	RefBps      *uint64 `json:"ref_bps,omitempty"`
+	// The depositor's limit on what the payout pays for its transaction on the
+	// destination chain (max_fee, short f): sats for a Bitcoin payout, wei of gas
+	// for one on Ethereum. The router passes it to the withdrawal, which refuses
+	// a higher fee; the swap then does not run and the deposit is owed home.
+	MaxFee *int64 `json:"max_fee,omitempty"`
 	// Where the router refunds a settlement that fails after the swap (an L1
 	// withdrawal whose receipt fails): the depositor, never this contract.
 	ReturnAddress *ReturnAddress `json:"return_address,omitempty"`

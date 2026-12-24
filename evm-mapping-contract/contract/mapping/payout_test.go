@@ -715,11 +715,11 @@ func TestPayout_ReturnAssetIsForAContractPayingAHiveSender(t *testing.T) {
 func TestPayout_PayoutGasFeeIsWhatAPayoutPays(t *testing.T) {
 	rpBridge(t, ethWei(20), rtRouter)
 	SetETHGasLimit(60_000)
-	quoted, _ := PayoutGasFee("eth", 0)
+	quoted, quotedWei, _ := PayoutGasFee("eth", 0)
 	if _, err := rtUnmapETH(t, "hive:alice", "", rpNow); err != nil {
 		t.Fatal(err)
 	}
-	if paid := new(big.Int).Sub(big.NewInt(1e16), GetPendingSpend(0).Amount); quoted == nil || paid.Cmp(quoted) != 0 {
+	if paid := new(big.Int).Sub(big.NewInt(1e16), GetPendingSpend(0).Amount); quoted == nil || paid.Cmp(quoted) != 0 || quotedWei.Cmp(quoted) != 0 {
 		t.Fatalf("quoted %v, paid %s", quoted, paid)
 	}
 	var tok [20]byte
@@ -728,13 +728,14 @@ func TestPayout_PayoutGasFeeIsWhatAPayoutPays(t *testing.T) {
 		t.Fatal(err)
 	}
 	SetTokenGasRate("USDC", big.NewInt(1_760_000_000))
-	if got, _ := PayoutGasFee("USDC", 0); got == nil || got.Cmp(big.NewInt(228_800)) != 0 {
-		t.Fatalf("USDC payout_gas_fee %v, want 228800", got)
+	// The wei is what max_fee is compared with: 228,800 at 1,760 USDC per ETH.
+	if got, wei, _ := PayoutGasFee("USDC", 0); got == nil || got.Cmp(big.NewInt(228_800)) != 0 || wei.Cmp(big.NewInt(130_000_000_000_000)) != 0 {
+		t.Fatalf("USDC payout_gas_fee %v (%v wei), want 228800 (130000000000000 wei)", got, wei)
 	}
 	// Priced at the gas_limit the wallet sends: exactly what that payout pays.
 	SetPendingNonce(1)
 	SetConfirmedNonce(1)
-	quoted25, _ := PayoutGasFee("eth", 25_200)
+	quoted25, _, _ := PayoutGasFee("eth", 25_200)
 	asContract(t, rtRouter, "hive:alice", rpNow)
 	if _, err := HandleUnmapETH(&TransferParams{Amount: "10000000000000000", To: qfTo, Asset: "eth", DeductFee: true,
 		RefundTo: "hive:alice", GasLimit: 25_200}, [20]byte{1}, 1); err != nil {
@@ -743,14 +744,14 @@ func TestPayout_PayoutGasFeeIsWhatAPayoutPays(t *testing.T) {
 	if paid := new(big.Int).Sub(big.NewInt(1e16), GetPendingSpend(1).Amount); quoted25 == nil || paid.Cmp(quoted25) != 0 || quoted25.Cmp(quoted) >= 0 {
 		t.Fatalf("quoted at 25,200 %v, paid %s (default-priced %s)", quoted25, paid, quoted)
 	}
-	if f, _ := PayoutGasFee("eth", constants.MaxPayoutGasLimit+1); f != nil {
+	if f, _, _ := PayoutGasFee("eth", constants.MaxPayoutGasLimit+1); f != nil {
 		t.Fatal("a gas_limit a payout may not ask for was priced")
 	}
-	if f, _ := PayoutGasFee("nope", 0); f != nil {
+	if f, _, _ := PayoutGasFee("nope", 0); f != nil {
 		t.Fatal("an unknown asset has no fee")
 	}
 	as(t, "hive:alice", qfStale)
-	if f, stale := PayoutGasFee("eth", 0); f == nil || f.Cmp(quoted) != 0 || !stale {
+	if f, _, stale := PayoutGasFee("eth", 0); f == nil || f.Cmp(quoted) != 0 || !stale {
 		t.Fatalf("without a fresh header the payout waits for one: the fee is the last header's, marked stale; got %v stale=%v", f, stale)
 	}
 }
