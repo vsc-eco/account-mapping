@@ -20,7 +20,7 @@ func TestRollMinedSettlesItsGas(t *testing.T) {
 	sdk.StateSetObject(constants.GasReserveKey, "1000000000000000")
 	SetSupply("eth", Supply{Active: wei("1000000000000000"), User: new(big.Int), Fee: new(big.Int)})
 	ps := GetPendingSpend(0)
-	ps.GasCost = big.NewInt(84_000_000_000_000)
+	prepaidAt4Gwei(t, ps)
 	StorePendingSpend(*ps)
 	w.last = 100 + constants.WithdrawalRollWindow
 	w.header(w.last, [32]byte{}, [32]byte{})

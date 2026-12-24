@@ -109,7 +109,7 @@ func TestOwedHome_SendHomeOwedSendsFromTheHold(t *testing.T) {
 	if ps.From != constants.OwedHomeHoldAccount || ps.RefundTo != did || !strings.EqualFold(ps.To, addr) {
 		t.Fatalf("owed send %+v", ps)
 	}
-	if want := new(big.Int).Sub(big.NewInt(2e16), ProofFee("eth")); new(big.Int).Add(ps.Amount, payoutGasFee(constants.ETHTransferGas, 1e9, 2_000_000_000)).Cmp(want) != 0 {
+	if want := new(big.Int).Sub(big.NewInt(2e16), ProofFee("eth")); new(big.Int).Add(ps.Amount, payoutGasFee(constants.ETHTransferGas, 1e9, poTip)).Cmp(want) != 0 {
 		t.Fatalf("sent %s: want 0.02 ETH less the proof fee and the payout fee", ps.Amount)
 	}
 	if _, err := HandleSendHome("address="+addr+"&asset=eth&owed=1", [20]byte{1}, 1); err == nil {
@@ -349,7 +349,7 @@ func TestOwedHome_RolledOwedSendIsSentAgain(t *testing.T) {
 		}
 	}
 	again := GetPendingSpend(1)
-	fee := payoutGasFee(constants.ETHTransferGas, 1e9, 2_000_000_000)
+	fee := payoutGasFee(constants.ETHTransferGas, 1e9, poTip)
 	if again == nil || new(big.Int).Add(again.Amount, fee).Cmp(ps.Amount) != 0 || !strings.EqualFold(again.To, addr) || again.RefundTo != did || again.Attempt != 1 {
 		t.Fatalf("second send %+v, want %s less its own gas %s to %s again", again, ps.Amount, fee, addr)
 	}

@@ -21,7 +21,9 @@ import (
 // withdrawal keeps EVM-FEE-1 (prepay the maximum, the unused part back to the
 // balance it came from).
 
-const poTip = uint64(2_000_000_000)
+// poTip is the tip at the test headers' 1 gwei base fee (gasTip: a fifth of it is
+// under the 0.5 gwei floor).
+const poTip = constants.MinGasTip
 
 // poSettle settles ps as mined first in its block (txIndex 0) at gasUsed and
 // the rpBridge header's 1 gwei base fee.
@@ -47,9 +49,9 @@ func TestPayout_ETHPaysItsLimitAtTheExpectedPriceAndNothingComesBack(t *testing.
 			}
 			ethInvariant(t, "after issue")
 			ps := GetPendingSpend(0)
-			fee := payoutGasFee(gas, 1e9, poTip) // gas x 3.5 gwei
-			_, maxWei, _ := safeGasFee(gas, 1e9, 2, poTip)
-			if want := new(big.Int).Mul(new(big.Int).SetUint64(gas), big.NewInt(3_500_000_000)); fee.Cmp(want) != 0 {
+			fee := payoutGasFee(gas, 1e9, poTip) // gas x 2 gwei
+			_, maxWei, _ := safeGasFee(gas, 1e9, 2, constants.MaxGasTip)
+			if want := new(big.Int).Mul(new(big.Int).SetUint64(gas), big.NewInt(2_000_000_000)); fee.Cmp(want) != 0 {
 				t.Fatalf("payout fee %s, want %s", fee, want)
 			}
 			if want := new(big.Int).Sub(big.NewInt(1e16), fee); ps.Amount.Cmp(want) != 0 {
@@ -70,7 +72,7 @@ func TestPayout_ETHPaysItsLimitAtTheExpectedPriceAndNothingComesBack(t *testing.
 			if GetBalance("hive:alice", "eth").Sign() != 0 || GetBalance(rtRouter, "eth").Cmp(new(big.Int).Sub(routerBefore, new(big.Int).Add(big.NewInt(1e16), ProofFee("eth")))) != 0 {
 				t.Fatal("a gas refund reached a Magi balance")
 			}
-			real := new(big.Int).Mul(big.NewInt(int64(constants.ETHTransferGas)), big.NewInt(3e9))
+			real := new(big.Int).Mul(big.NewInt(int64(constants.ETHTransferGas)), big.NewInt(1e9+int64(poTip)))
 			if got, want := new(big.Int).Sub(getGasReserve(), reserve0), new(big.Int).Sub(fee, real); got.Cmp(want) != 0 {
 				t.Fatalf("reserve moved %s, want fee - real cost %s", got, want)
 			}
@@ -124,16 +126,16 @@ func TestPayout_TokenPaysAnERC20TransferAtTheExpectedPrice(t *testing.T) {
 		t.Fatalf("routed USDC: %q %v", out, err)
 	}
 	ps := GetPendingSpend(0)
-	// 65,000 x 3.5 gwei = 0.0002275 ETH x 1,760 = 0.4004 USDC, rounded up.
+	// 65,000 x 2 gwei = 0.00013 ETH x 1,760 = 0.2288 USDC, rounded up.
 	wantFee := tokenGasFee("USDC", payoutGasFee(65_000, 1e9, poTip), 3_000_000)
-	if wantFee.Cmp(big.NewInt(400_400)) != 0 {
-		t.Fatalf("token fee %s, want 400400", wantFee)
+	if wantFee.Cmp(big.NewInt(228_800)) != 0 {
+		t.Fatalf("token fee %s, want 228800", wantFee)
 	}
 	if got := new(big.Int).Sub(big.NewInt(3_094_000), ps.Amount); got.Cmp(wantFee) != 0 {
 		t.Fatalf("token fee taken %s, want %s", got, wantFee)
 	}
 	// The old charge: the 200,000 limit at 4 gwei, 1.408 USDC.
-	_, maxWei, _ := safeGasFee(200_000, 1e9, 2, poTip)
+	_, maxWei, _ := safeGasFee(200_000, 1e9, 2, constants.MaxGasTip)
 	if old := tokenGasFee("USDC", maxWei, 3_000_000); old.Cmp(big.NewInt(1_408_000)) != 0 {
 		t.Fatalf("old charge %s", old)
 	}
@@ -148,7 +150,7 @@ func TestPayout_TokenPaysAnERC20TransferAtTheExpectedPrice(t *testing.T) {
 	if GetBalance("hive:alice", "USDC").Sign() != 0 || GetBalance(constants.TokenGasFeeRecipient, "USDC").Cmp(feeRecipient) != 0 {
 		t.Fatal("a token gas refund moved")
 	}
-	real := new(big.Int).Mul(big.NewInt(45_148), big.NewInt(3e9))
+	real := new(big.Int).Mul(big.NewInt(45_148), big.NewInt(1e9+int64(poTip)))
 	if got, want := new(big.Int).Sub(reserve0, getGasReserve()), real; got.Cmp(want) != 0 {
 		t.Fatalf("reserve paid %s, want the real cost %s", got, want)
 	}
@@ -166,12 +168,12 @@ func TestPayout_OwnWithdrawalKeepsItsRefund(t *testing.T) {
 		t.Fatalf("own unmap: %q %v", out, err)
 	}
 	ps := GetPendingSpend(0)
-	_, maxWei, _ := safeGasFee(60_000, 1e9, 2, poTip)
+	_, maxWei, _ := safeGasFee(60_000, 1e9, 2, constants.MaxGasTip)
 	if ps.GasCost.Cmp(maxWei) != 0 || new(big.Int).Sub(big.NewInt(1e16), ps.Amount).Cmp(maxWei) != 0 {
 		t.Fatalf("own withdrawal: GasCost %s, sent %s; want the maximum %s prepaid", ps.GasCost, ps.Amount, maxWei)
 	}
 	poSettle(t, ps, constants.ETHTransferGas)
-	real := new(big.Int).Mul(big.NewInt(int64(constants.ETHTransferGas)), big.NewInt(3e9))
+	real := new(big.Int).Mul(big.NewInt(int64(constants.ETHTransferGas)), big.NewInt(1e9+int64(poTip)))
 	refund := new(big.Int).Sub(GetBalance("hive:alice", "eth"), new(big.Int).Sub(start, new(big.Int).Add(big.NewInt(1e16), ProofFee("eth"))))
 	if want := new(big.Int).Sub(maxWei, real); refund.Cmp(want) != 0 {
 		t.Fatalf("own refund %s, want %s", refund, want)
@@ -219,7 +221,7 @@ func TestPayout_SendHomeIsAPayout(t *testing.T) {
 	if out, err := HandleSendHome("address="+holderAddr+"&asset=eth", [20]byte{1}, 1); err != nil || !strings.HasPrefix(out, "issued:") {
 		t.Fatalf("plain sendHome: %q %v", out, err)
 	}
-	_, maxWei, _ := safeGasFee(60_000, 1e9, 2, poTip)
+	_, maxWei, _ := safeGasFee(60_000, 1e9, 2, constants.MaxGasTip)
 	if got := new(big.Int).Sub(big.NewInt(2e16), GetPendingSpend(0).Amount); got.Cmp(maxWei) != 0 {
 		t.Fatalf("plain sendHome prepaid %s, want the maximum %s (refunded later)", got, maxWei)
 	}
@@ -338,7 +340,7 @@ func TestPayout_CancelledPayoutGoesBackToHive(t *testing.T) {
 // the two is accepted (it was refused while the fee was the maximum).
 func TestPayout_MaxFeeBoundsWhatItPays(t *testing.T) {
 	fee := payoutGasFee(constants.ETHTransferGas, 1e9, poTip)
-	_, maxWei, _ := safeGasFee(constants.ETHTransferGas, 1e9, 2, poTip)
+	_, maxWei, _ := safeGasFee(constants.ETHTransferGas, 1e9, 2, constants.MaxGasTip)
 	between := new(big.Int).Add(fee, big.NewInt(1))
 	if between.Cmp(maxWei) >= 0 {
 		t.Fatal("fixture: no room between the fee and the maximum")
@@ -713,7 +715,7 @@ func TestPayout_ReturnAssetIsForAContractPayingAHiveSender(t *testing.T) {
 func TestPayout_PayoutGasFeeIsWhatAPayoutPays(t *testing.T) {
 	rpBridge(t, ethWei(20), rtRouter)
 	SetETHGasLimit(60_000)
-	quoted := PayoutGasFee("eth", 0)
+	quoted, _ := PayoutGasFee("eth", 0)
 	if _, err := rtUnmapETH(t, "hive:alice", "", rpNow); err != nil {
 		t.Fatal(err)
 	}
@@ -726,13 +728,13 @@ func TestPayout_PayoutGasFeeIsWhatAPayoutPays(t *testing.T) {
 		t.Fatal(err)
 	}
 	SetTokenGasRate("USDC", big.NewInt(1_760_000_000))
-	if got := PayoutGasFee("USDC", 0); got == nil || got.Cmp(big.NewInt(400_400)) != 0 {
-		t.Fatalf("USDC payout_gas_fee %v, want 400400", got)
+	if got, _ := PayoutGasFee("USDC", 0); got == nil || got.Cmp(big.NewInt(228_800)) != 0 {
+		t.Fatalf("USDC payout_gas_fee %v, want 228800", got)
 	}
 	// Priced at the gas_limit the wallet sends: exactly what that payout pays.
 	SetPendingNonce(1)
 	SetConfirmedNonce(1)
-	quoted25 := PayoutGasFee("eth", 25_200)
+	quoted25, _ := PayoutGasFee("eth", 25_200)
 	asContract(t, rtRouter, "hive:alice", rpNow)
 	if _, err := HandleUnmapETH(&TransferParams{Amount: "10000000000000000", To: qfTo, Asset: "eth", DeductFee: true,
 		RefundTo: "hive:alice", GasLimit: 25_200}, [20]byte{1}, 1); err != nil {
@@ -741,15 +743,15 @@ func TestPayout_PayoutGasFeeIsWhatAPayoutPays(t *testing.T) {
 	if paid := new(big.Int).Sub(big.NewInt(1e16), GetPendingSpend(1).Amount); quoted25 == nil || paid.Cmp(quoted25) != 0 || quoted25.Cmp(quoted) >= 0 {
 		t.Fatalf("quoted at 25,200 %v, paid %s (default-priced %s)", quoted25, paid, quoted)
 	}
-	if PayoutGasFee("eth", constants.MaxPayoutGasLimit+1) != nil {
+	if f, _ := PayoutGasFee("eth", constants.MaxPayoutGasLimit+1); f != nil {
 		t.Fatal("a gas_limit a payout may not ask for was priced")
 	}
-	if PayoutGasFee("nope", 0) != nil {
+	if f, _ := PayoutGasFee("nope", 0); f != nil {
 		t.Fatal("an unknown asset has no fee")
 	}
 	as(t, "hive:alice", qfStale)
-	if PayoutGasFee("eth", 0) != nil {
-		t.Fatal("without a fresh header a payout is refused: no fee")
+	if f, stale := PayoutGasFee("eth", 0); f == nil || f.Cmp(quoted) != 0 || !stale {
+		t.Fatalf("without a fresh header the payout waits for one: the fee is the last header's, marked stale; got %v stale=%v", f, stale)
 	}
 }
 
@@ -790,7 +792,7 @@ func TestPayout_RolledPayoutIsSentAgain(t *testing.T) {
 		t.Fatalf("drained %d", n)
 	}
 	again := GetPendingSpend(1)
-	fee := payoutGasFee(constants.ETHTransferGas, 1e9, 2_000_000_000)
+	fee := payoutGasFee(constants.ETHTransferGas, 1e9, poTip)
 	if again == nil || new(big.Int).Add(again.Amount, fee).Cmp(ps.Amount) != 0 || again.Attempt != 1 || !again.Payout || again.ReturnAsset != "hbd" {
 		t.Fatalf("second send %+v: want the value less its own gas %s, attempt 1", again, fee)
 	}
@@ -931,7 +933,7 @@ func TestPayout_QueuedFeeOnTopSurplusGoesBackToTheContract(t *testing.T) {
 	if n := drainWith(1, [20]byte{1}, 8); n != 1 {
 		t.Fatalf("drained %d", n)
 	}
-	fee := payoutGasFee(constants.ETHTransferGas, 1e9, 2_000_000_000)
+	fee := payoutGasFee(constants.ETHTransferGas, 1e9, poTip)
 	paid := new(big.Int).Sub(routerBefore, GetBalance(rtRouter, "eth"))
 	if want := new(big.Int).Add(big.NewInt(1e16), new(big.Int).Add(fee, ProofFee("eth"))); paid.Cmp(want) != 0 {
 		t.Fatalf("router paid %s net, want amount + payout fee + proof fee %s", paid, want)

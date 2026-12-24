@@ -64,7 +64,7 @@ func TestRefundTo_StalePriceQueuesThenSends(t *testing.T) {
 		t.Fatalf("drain issued %d, queue %d", n, QueueLen())
 	}
 	ps := GetPendingSpend(0)
-	if fee := payoutGasFee(constants.ETHTransferGas, 1e9, 2_000_000_000); new(big.Int).Sub(big.NewInt(1e16), ps.Amount).Cmp(fee) != 0 {
+	if fee := payoutGasFee(constants.ETHTransferGas, 1e9, poTip); new(big.Int).Sub(big.NewInt(1e16), ps.Amount).Cmp(fee) != 0 {
 		t.Fatalf("sent %s, want the amount less the payout fee %s", ps.Amount, fee)
 	}
 	if GetBalance("hive:alice", "eth").Sign() != 0 {
@@ -153,7 +153,7 @@ func TestRefundTo_DroppedAndFeeOnTopGoToTheUser(t *testing.T) {
 	if ps == nil || ps.RefundTo != "hive:alice" {
 		t.Fatalf("issued record %+v", ps)
 	}
-	fee := payoutGasFee(constants.ETHTransferGas, 1e9, 2_000_000_000)
+	fee := payoutGasFee(constants.ETHTransferGas, 1e9, poTip)
 	debited := new(big.Int).Sub(routerBefore, GetBalance(rtRouter, "eth"))
 	if want := new(big.Int).Add(big.NewInt(1e16), new(big.Int).Add(fee, ProofFee("eth"))); debited.Cmp(want) != 0 {
 		t.Fatalf("router debited %s, want amount + payout fee + proof fee %s", debited, want)

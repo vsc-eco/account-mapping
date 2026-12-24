@@ -149,6 +149,28 @@ const ERC20TransferGas = uint64(65_000)
 // fee rising before inclusion, and the fixed tip is added on top.
 const PayoutBaseFeePct = int64(150)
 
+// The priority fee (tip) a withdrawal is signed and charged with
+// (mapping.gasTip): 20% of the base fee, THORChain's share of its gas rate,
+// never under MinGasTip nor over MaxGasTip. It was a flat 2 gwei, which at a
+// base fee of 0.1 gwei was 95% of what a payout paid for gas. Over 29,440
+// blocks of 11-19..12-24 this tip was above the block's 25th percentile tip in
+// 99.89%, and never waited more than one block; a flat 0.5 gwei: 99.66%.
+//
+// The signed fee cap keeps its 2 gwei (MaxGasTip) whatever the tip: it is what
+// lets a transaction mine after the base fee rises, and only what is burned is
+// paid.
+const GasTipDivisor = uint64(5)
+const MinGasTip = uint64(500_000_000)
+const MaxGasTip = uint64(2_000_000_000)
+
+// The tip and base fee multiple of a re-signed withdrawal (replaceWithdrawal,
+// rollWithdrawal), and the highest tip repeating one can reach by its 10% steps
+// (mapping.resignFees): rolling is permissionless, and a transaction stuck for
+// another reason than its fee must not have its tip raised without end.
+const ResignGasTip = uint64(4_000_000_000)
+const ResignBaseFeeMultiple = uint64(3)
+const MaxResignGasTip = uint64(16_000_000_000)
+
 // GLAM-1: the L1 gas limit of an ETH withdrawal. 21,000 pays a transfer to an
 // account that exists. Under Glamsterdam's state-creation pricing (EIP-8037,
 // live on Sepolia since 2026-10-06, mainnet date not set) a transfer that
@@ -190,10 +212,20 @@ const GasReserveExtraPrefix = "gx" + DirPathDelimiter
 const GasTokenFeePrefix = "gt" + DirPathDelimiter
 const ProofFeeRecipient = "hive:altera.app"
 
-// TokenGasRatePrefix (tgr-{symbol}) is the owner-set price of 1 ETH in a
-// token's smallest units (A11): an ERC-20 withdrawal pays the L1 gas the ETH
-// reserve fronts for it, in the token, to RevertFeeRecipient. Unset: no charge.
+// TokenGasRatePrefix (tgr-{symbol}) is the price of 1 ETH in a token's smallest
+// units (A11): an ERC-20 withdrawal pays the L1 gas the ETH reserve fronts for
+// it, in the token, to RevertFeeRecipient. Unset: no charge. Set by the owner
+// (setTokenGasRate), or, for a token with a price feed, by updateTokenRate.
 const TokenGasRatePrefix = "tgr" + DirPathDelimiter
+
+// TokenRateFeedPrefix (trf-{symbol}) is a token's price feed (TOKEN-RATE-1,
+// mapping/token_rate.go): the pool its price is proven from, the block of the
+// rate in force, and the storage root proven for the next update.
+const TokenRateFeedPrefix = "trf" + DirPathDelimiter
+
+// TokenRateMaxStepPct is how far one update may move a token's rate, in percent
+// of the rate in force.
+const TokenRateMaxStepPct = int64(20)
 
 // RevertFeeRecipient receives an ERC-20 withdrawal's revert fee (USDC-1): the
 // operator, who pays for the proofs and tops up the ETH gas reserve that paid

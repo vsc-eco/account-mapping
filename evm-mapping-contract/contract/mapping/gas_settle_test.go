@@ -188,7 +188,7 @@ func TestEVMFee1_TokenWithdrawalRefundsTheReserveAndTheTokenFee(t *testing.T) {
 	w := newGasWorld(t, "usdc")
 	defer sdk.ResetStubState()
 	ps := GetPendingSpend(0)
-	setSpendTokenGasFee(0, big.NewInt(1_000_000)) // 1 USDC paid for gsPrepaid of gas, as issueQueued books it
+	setSpendTokenGasFee(0, big.NewInt(1_000_000), new(big.Int)) // as a withdrawal issued before the charged gas was recorded: 1 USDC for all of gsPrepaid
 	IncBalance(constants.TokenGasFeeRecipient, "usdc", big.NewInt(1_000_000))
 	tokenAddr, _ := crypto.HexToAddress(ps.TokenAddress)
 	vault, _ := crypto.HexToAddress(ps.VaultAtQueue)

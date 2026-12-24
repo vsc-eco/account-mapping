@@ -197,24 +197,24 @@ func TestA11_TokenWithdrawalPaysItsGasInTheToken(t *testing.T) {
 		}
 		return GetPendingSpend(0), new(big.Int).Sub(before, GetSupply("USDC").Active)
 	}
-	// 65,000 gas at 2x the 1 gwei base fee + 2 gwei tip = 2.6e14 wei; at 3,000
-	// USDC per ETH that is 0.78 USDC.
+	// 65,000 gas at 1.5x the 1 gwei base fee + 0.5 gwei tip = 1.3e14 wei; at
+	// 3,000 USDC per ETH that is 0.39 USDC.
 	ps, out := issue("3000000000")
 	_, _, data, _ := decodeUnsignedEIP1559(hexBytes(ps.UnsignedTxHex))
 	sent := new(big.Int).SetBytes(data[36:68])
-	if sent.Cmp(big.NewInt(2_220_000)) != 0 || ps.Amount.Cmp(sent) != 0 {
-		t.Fatalf("sends %s (record %s), want 3 USDC less the 0.78 USDC gas fee", sent, ps.Amount)
+	if sent.Cmp(big.NewInt(2_610_000)) != 0 || ps.Amount.Cmp(sent) != 0 {
+		t.Fatalf("sends %s (record %s), want 3 USDC less the 0.39 USDC gas fee", sent, ps.Amount)
 	}
-	if got := GetBalance(constants.TokenGasFeeRecipient, "USDC"); got.Cmp(big.NewInt(780_000)) != 0 {
-		t.Fatalf("operator got %s, want 780000", got)
+	if got := GetBalance(constants.TokenGasFeeRecipient, "USDC"); got.Cmp(big.NewInt(390_000)) != 0 {
+		t.Fatalf("operator got %s, want 390000", got)
 	}
 	if out.Cmp(sent) != 0 {
 		t.Fatalf("custody fell by %s, want only what left (%s): the fee stays in custody", out, sent)
 	}
-	// Rounded up: 2.6e14 wei at 3,000.000001 USDC per ETH is 780,000.00026.
+	// Rounded up: 1.3e14 wei at 3,000.000001 USDC per ETH is 390,000.00013.
 	issue("3000000001")
-	if got := GetBalance(constants.TokenGasFeeRecipient, "USDC"); got.Cmp(big.NewInt(780_001)) != 0 {
-		t.Fatalf("operator got %s, want 780001 (rounded up)", got)
+	if got := GetBalance(constants.TokenGasFeeRecipient, "USDC"); got.Cmp(big.NewInt(390_001)) != 0 {
+		t.Fatalf("operator got %s, want 390001 (rounded up)", got)
 	}
 	// A rate far off is capped at half the minimum withdrawal.
 	ps, _ = issue("3000000000000")
