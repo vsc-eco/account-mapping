@@ -132,7 +132,7 @@ func inactiveAnchor(prev, height, grace uint32) uint32 {
 // still booked then is not at the address, and without this the generation stays
 // funded and no new key can ever be made. The reserve pays, so the owner tops it
 // up first and no holder loses.
-func HandleWriteOffDust(byOwner bool) (string, error) {
+func HandleWriteOffDust(ownerGen *uint32) (string, error) {
 	vaults, _, _, err := LoadVaultState()
 	if err != nil {
 		return "", err
@@ -158,9 +158,8 @@ func HandleWriteOffDust(byOwner bool) (string, error) {
 			tokens = tokens || VaultBook(v.Generation, sym).Sign() > 0
 		}
 		dust := VaultBook(v.Generation, constants.NativeAsset)
-		at, swept := ethSweptProofBlock(v.Generation)
-		swept = swept && lastBookedHeight(v.Generation) <= at // no deposit since: that one is there and can be swept
-		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 && !(byOwner && swept) {
+		_, swept := ethSweptProofBlock(v.Generation)
+		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 && !(swept && ownerGen != nil && *ownerGen == v.Generation) {
 			continue
 		}
 		if getGasReserve().Cmp(dust) < 0 {

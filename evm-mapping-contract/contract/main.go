@@ -401,11 +401,19 @@ func retireVault(input *string) *string {
 }
 
 //go:wasmexport writeOffDust
-func writeOffDust(_ *string) *string {
+func writeOffDust(input *string) *string {
 	checkOperator()
 	assertNotPaused()
-	owner := sdk.GetEnvKey("contract.owner")
-	out, err := mapping.HandleWriteOffDust(owner != nil && sdk.GetEnv().Caller.String() == *owner)
+	var p struct {
+		Gen *uint32 `json:"gen"` // the owner's: more than dust, of this generation
+	}
+	if input != nil && *input != "" {
+		ownerInput(input, &p)
+	}
+	if owner := sdk.GetEnvKey("contract.owner"); p.Gen != nil && (owner == nil || sdk.GetEnv().Caller.String() != *owner) {
+		ce.CustomAbort(ce.NewContractError(ce.ErrNoPermission, "writeOffDust: only the owner names a generation"))
+	}
+	out, err := mapping.HandleWriteOffDust(p.Gen)
 	if err != nil {
 		ce.CustomAbort(err)
 	}

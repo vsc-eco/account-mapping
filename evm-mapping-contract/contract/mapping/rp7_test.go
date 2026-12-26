@@ -113,10 +113,19 @@ func mapERC20(n uint64, receipt []byte, nodes [][]byte, logIndex uint64) error {
 		TokenAddress: "0x" + hex.EncodeToString(rp7USDC[:])}}, rp7Vault, 1)
 }
 
+// The mark "deployed" (dca-, dca2-) names a generation and a version, not the
+// bytes: other bytes under the same version would give a new, empty address that
+// counts as deployed, and ETH sent there is lost. So the bytes of a released
+// version never change; other bytes are a new version with a mark of its own.
 func TestRP7_DepositContractAddressIsTheCREATE2Address(t *testing.T) {
-	code, _ := hex.DecodeString(constants.DepositCreationCode)
-	if hex.EncodeToString(crypto.Keccak256(code)) != constants.DepositCreationCodeHash {
-		t.Fatal("DepositCreationCode does not hash to DepositCreationCodeHash (l1-deposit pins the same hash)")
+	for hash, creation := range map[string]string{ // l1-deposit pins the same two
+		"14392c96a95bc649b2b82d231436c17e70a3fa11ee2000545193d00aa14b713b": constants.DepositCreationCode,
+		"c727ea3c5ec544dc3ba14374e751036ed061ca7bb4122ba6417d4b4f0fc6e105": constants.DepositCreationCodeV2,
+	} {
+		code, _ := hex.DecodeString(creation)
+		if h := hex.EncodeToString(crypto.Keccak256(code)); h != hash {
+			t.Fatalf("a released MagiDeposit changed: its creation code hashes to %s, released was %s", h, hash)
+		}
 	}
 	// cast create2 --deployer 0x4e59..956C --salt 0 --init-code <creation ++ abi(vault)>
 	if got := crypto.ChecksumHex(DepositContractAddress(rp7Vault)); got != "0x992421A176328dACaAa0f50ee5c840d49bd16DD7" {
