@@ -31,27 +31,14 @@ func SetProofFee(asset string, fee *big.Int) {
 }
 
 // MaxProofFee is the highest proving fee setProofFee takes for an asset: half
-// its smallest creditable deposit, so a deposit at the floor still credits its
-// sender most of it.
+// its smallest creditable deposit (a bound kept from when deposits paid it;
+// since DEPOSIT-FREE-1 only withdrawals do).
 func MaxProofFee(minDeposit *big.Int) *big.Int {
 	return new(big.Int).Div(minDeposit, big.NewInt(2))
 }
 
-// takeDepositProofFee pays the proving fee out of a deposit's credit to
-// ProofFeeRecipient and returns what is left for the depositor (all of it
-// when the credit is smaller than the fee). Supply is unchanged: the
-// recipient's balance is user supply like any other.
-func takeDepositProofFee(asset string, credit *big.Int) *big.Int {
-	fee := ProofFee(asset)
-	if fee.Cmp(credit) > 0 {
-		fee.Set(credit)
-	}
-	if fee.Sign() > 0 {
-		IncBalance(constants.ProofFeeRecipient, asset, fee)
-		sdk.Log("prooffee|deposit|a=" + asset + "|s=" + fee.String())
-	}
-	return new(big.Int).Sub(credit, fee)
-}
+// DEPOSIT-FREE-1: deposits pay no proving fee (they are credited in full, as
+// on the BTC bridge); the fee is charged on withdrawals only.
 
 // chargeWithdrawalProofFee moves asset's proving fee from payer to
 // ProofFeeRecipient (a Magi transfer; supply is unchanged). The caller checks
@@ -98,8 +85,8 @@ func ProofFeeFloor(asset string) *big.Int {
 	return big.NewInt(info.MinDeposit())
 }
 
-// TokenGasRate is the owner-set price of 1 ETH in symbol's smallest units, 0
-// when unset (A11).
+// TokenGasRate is the price of 1 ETH in symbol's smallest units, 0 when unset
+// (A11): proven from the token's price feed (token_rate.go) or set by the owner.
 func TokenGasRate(symbol string) *big.Int {
 	if v := sdk.StateGetObject(constants.TokenGasRatePrefix + symbol); v != nil {
 		if n, ok := new(big.Int).SetString(*v, 10); ok && n.Sign() > 0 {
@@ -119,18 +106,23 @@ func SetTokenGasRate(symbol string, rate *big.Int) {
 }
 
 // tokenGasFee is what an ERC-20 withdrawal of symbol pays in the token for
-// gasWei of L1 gas the ETH reserve fronts (A11): gasWei at the owner's rate,
-// rounded up, and at most half the token's minimum withdrawal (as the proving
-// fee is bounded), so a stale or wrong rate cannot take more; above that the
-// reserve carries the rest, as it carried all of it before.
+// gasWei of L1 gas the ETH reserve fronts (A11): gasWei at the token's rate,
+// rounded up.
+//
+// With an owner-set rate it is at most half the token's minimum withdrawal (as
+// the proving fee is bounded), so a stale or wrong rate cannot take more; above
+// that the reserve carries the rest, as it carried all of it before. A proven
+// rate (HasTokenRateFeed) needs no such bound, and it made the reserve pay for
+// every payout in a gas spike: the fee is then what the gas costs, as an ETH
+// payout's is, within the withdrawal's max_fee.
 func tokenGasFee(symbol string, gasWei *big.Int, minWithdrawal int64) *big.Int {
 	rate := TokenGasRate(symbol)
 	if rate.Sign() == 0 || gasWei.Sign() <= 0 {
 		return new(big.Int)
 	}
-	oneEth := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
-	fee := new(big.Int).Mul(gasWei, rate)
-	fee.Add(fee, new(big.Int).Sub(oneEth, big.NewInt(1)))
-	fee.Div(fee, oneEth)
+	fee := weiInToken(gasWei, rate)
+	if HasTokenRateFeed(symbol) {
+		return fee
+	}
 	return minBig(fee, big.NewInt(minWithdrawal/2))
 }

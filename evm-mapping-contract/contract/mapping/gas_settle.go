@@ -94,9 +94,10 @@ func gasSettleKey(nonce uint64) string {
 }
 
 // spendGasShares splits what ps prepaid for gas: the withdrawer's part (an ETH
-// withdrawal's fee, less what fee bumps drew from the reserve) and the token
-// an ERC-20 withdrawal paid for its gas. Read before the pending spend (and
-// with it gx-/gt-) is deleted.
+// withdrawal's fee, less what fee bumps drew from the reserve; for an ERC-20
+// the gas its token fee was charged for) and the token an ERC-20 withdrawal
+// paid for its gas. Read before the pending spend (and with it gx-/gt-) is
+// deleted.
 func spendGasShares(ps *PendingSpend) (userGas, tokenGasFee *big.Int) {
 	userGas, tokenGasFee = new(big.Int), new(big.Int)
 	if ps.GasCost == nil {
@@ -109,7 +110,13 @@ func spendGasShares(ps *PendingSpend) (userGas, tokenGasFee *big.Int) {
 		}
 		return
 	}
-	tokenGasFee.Set(bigState(gasTokenFeeKey(ps.Nonce)))
+	// The fee, and the gas in wei it was charged for (absent on a withdrawal
+	// issued before it was recorded).
+	if v := sdk.StateGetObject(gasTokenFeeKey(ps.Nonce)); v != nil {
+		fee, wei, _ := strings.Cut(*v, "|")
+		tokenGasFee.Set(parseAmount(fee))
+		userGas.Set(parseAmount(wei))
+	}
 	return
 }
 
@@ -138,8 +145,8 @@ func addSpendReserveExtra(nonce uint64, amount *big.Int) {
 	sdk.StateSetObject(k, new(big.Int).Add(bigState(k), amount).String())
 }
 
-func setSpendTokenGasFee(nonce uint64, fee *big.Int) {
-	sdk.StateSetObject(gasTokenFeeKey(nonce), fee.String())
+func setSpendTokenGasFee(nonce uint64, fee, wei *big.Int) {
+	sdk.StateSetObject(gasTokenFeeKey(nonce), fee.String()+"|"+wei.String())
 }
 
 func clearSpendGasShares(nonce uint64) {
@@ -176,8 +183,9 @@ func settleWithdrawalGas(g *gasSettle, gasUsed uint64) {
 	}
 	// The withdrawer pays the real cost up to their prepaid fee; the reserve
 	// fronted the rest (an ERC-20's gas, a fee bump) and gets back what is left.
+	// An ERC-20's gas is all the reserve's: its withdrawer paid in the token.
 	userGas := new(big.Int)
-	if g.UserGas != nil {
+	if g.UserGas != nil && g.Asset == constants.NativeAsset {
 		userGas.Set(minBig(g.UserGas, g.GasCost))
 	}
 	userRefund := new(big.Int).Sub(userGas, minBig(real, userGas))
@@ -195,8 +203,14 @@ func settleWithdrawalGas(g *gasSettle, gasUsed uint64) {
 	bookSpendRefund(&PendingSpend{VaultAtQueue: g.Vault, Asset: constants.NativeAsset}, unused)
 	tokenRefund := new(big.Int)
 	if g.Asset != constants.NativeAsset && g.TokenGasFee != nil && g.TokenGasFee.Sign() > 0 {
-		tokenRefund.Mul(g.TokenGasFee, unused)
-		tokenRefund.Div(tokenRefund, g.GasCost)
+		// The part of the fee charged for gas that was not burned. A withdrawal
+		// from before the charged gas was recorded paid for all of GasCost.
+		charged, left := g.GasCost, unused
+		if g.UserGas != nil && g.UserGas.Sign() > 0 {
+			charged, left = g.UserGas, new(big.Int).Sub(g.UserGas, minBig(real, g.UserGas))
+		}
+		tokenRefund.Mul(g.TokenGasFee, left)
+		tokenRefund.Div(tokenRefund, charged)
 		if tokenRefund.Sign() > 0 && DecBalance(constants.TokenGasFeeRecipient, g.Asset, tokenRefund) {
 			IncBalance(g.RefundTo, g.Asset, tokenRefund)
 		} else {

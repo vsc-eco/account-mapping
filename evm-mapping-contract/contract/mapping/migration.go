@@ -701,13 +701,20 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 	var mined *SweepVersion
 	for i := range r.Versions {
 		vto, vval, vdata, derr := decodeUnsignedEIP1559(hexBytes(r.Versions[i].Unsigned))
-		if derr == nil && vto == tx.To && bytesEqual(vdata, tx.Data) && vval.Cmp(new(big.Int).SetBytes(tx.Value)) == 0 {
+		if derr == nil && vto == tx.To && bytesEqual(vdata, tx.Data) && vval.Cmp(new(big.Int).SetBytes(tx.Value)) == 0 &&
+			sweepGasWithin(tx, r.Gas, r.Versions[i].FeeCap) {
 			mined = &r.Versions[i]
 			break
 		}
 	}
 	if mined == nil {
-		return ce.NewContractError(ce.ErrTransaction, "tx does not match any signed version of the sweep")
+		// EVM-THEFT-NONCE-SUBSTITUTION-1 (row 54): signed by the generation, at
+		// the sweep's authorized nonce, on this chain, in a verified header, yet
+		// none of the versions the bridge signed: a substitute the count-based
+		// gate cannot see. Halt (the call succeeds so the flag persists); the
+		// sweep stays open.
+		haltForSubstitutedSpend("sweep", r.Nonce, from, req.BlockHeight, "tx does not match any signed version of the sweep")
+		return nil
 	}
 
 	rcRaw, err := base64.StdEncoding.DecodeString(req.ReceiptProof)
@@ -898,4 +905,24 @@ func redriveSweepAt(gen uint32, nonce uint64, chainId uint64, pastCap bool) (str
 	putSweep(r)
 	sdk.TssSignKey(VaultKeyName(gen), ComputeSighash(unsigned))
 	return "re-drove sweep " + sweepKey(gen, nonce) + " at fee cap " + strconv.FormatUint(feeCap, 10), nil
+}
+
+// sweepGasWithin reports whether a mined sweep tx stays within the gas terms
+// of the version it matches (EVM-THEFT-FEE-SUBSTITUTION-BLIND-1, sweep site):
+// EIP-1559, no access / authorization list or blob, a gas limit and fee cap no
+// higher than the bridge signed. A copy with the version's to/value/data but a
+// huge tip burned the retiring vault's ETH as gas and was accepted; it now
+// matches no version, which sets the theft halt (below). A record field of 0
+// (written before it was kept) is not checked.
+func sweepGasWithin(tx *ParsedTx, gas, feeCap uint64) bool {
+	if tx.Type != 2 || tx.ExtraLists {
+		return false
+	}
+	if gas > 0 && tx.Gas > gas {
+		return false
+	}
+	if feeCap > 0 && tx.GasFeeCap > feeCap {
+		return false
+	}
+	return true
 }

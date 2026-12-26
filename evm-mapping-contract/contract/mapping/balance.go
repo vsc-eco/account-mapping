@@ -57,6 +57,18 @@ func safeGasFee(gasUnits, baseFeePerGas, multiplier, gasTipCap uint64) (uint64, 
 	return gasFeeCap, fee, nil
 }
 
+// gasTip is the priority fee a withdrawal is signed and charged with
+// (constants.GasTipDivisor).
+func gasTip(baseFee uint64) uint64 {
+	return min(max(baseFee/constants.GasTipDivisor, constants.MinGasTip), constants.MaxGasTip)
+}
+
+// signedGasFee is a withdrawal's signed fee cap and the most gas units can burn
+// under it: 2 x base fee + MaxGasTip.
+func signedGasFee(gasUnits, baseFee uint64) (uint64, *big.Int, error) {
+	return safeGasFee(gasUnits, baseFee, 2, constants.MaxGasTip)
+}
+
 // review6 L1/X3 note: the SafeMul64 / SafeMulUint64 / computeGasFeeCap int64
 // helpers this commit introduced are intentionally omitted on this base. Main
 // already rebuilt all fee arithmetic on *big.Int (see safeGasFee above), which
