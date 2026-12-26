@@ -232,6 +232,44 @@ func lastBookedHeight(gen uint32) uint64 {
 	return 0
 }
 
+// sweepOrder is v's place in the queue: the highest goes first, then the oldest.
+// One that may have to wait must not hold up the others: -1 with a sweep open (one
+// to an older vault stays open for good), and with a token its ETH up to 0.02, which
+// pays that sweep's gas at about 150 gwei (short of it, it waits for a top-up).
+// Late deposits come after one that was never empty and has any ETH.
+func sweepOrder(v *Vault) *big.Int {
+	if hasOpenSweep(v.Generation) {
+		return big.NewInt(-1)
+	}
+	enough := big.NewInt(20 * constants.MinETHDeposit)
+	eth, order := VaultBook(v.Generation, constants.NativeAsset), enough
+	for _, sym := range RegisteredSymbols() {
+		if eth.Cmp(enough) < 0 && VaultBook(v.Generation, sym).Sign() > 0 {
+			order = eth
+		}
+	}
+	if eth.Sign() > 0 && !holdsLateOnly(v) {
+		order = new(big.Int).Add(order, enough)
+	}
+	return order
+}
+
+// withdrawalsAwaitOldVaults: the vault in use cannot pay the queue without what the old
+// ones hold (activeGenCovers: Active + queued - old books < queued), or not the ETH for
+// its gas.
+func withdrawalsAwaitOldVaults() bool {
+	short := func(asset string, spare int64) bool {
+		old := SupersededBookTotal(asset)
+		return old.Sign() > 0 && old.Add(old, big.NewInt(spare)).Cmp(GetSupply(asset).Active) > 0
+	}
+	for _, a := range vaultAssets() {
+		if QueuedDebit(a).Sign() > 0 && (short(a, 0) || short(constants.NativeAsset, 20*constants.MinETHDeposit)) {
+			return true
+		}
+	}
+	return false
+}
+
 // migrationTarget is the first funded Retiring, else Draining, generation (BTC
 // SHADOW R0: an empty one never shadows a funded one) and the active successor.
 func migrationTarget() (target *Vault, successor *Vault, vaults VaultRegistry, err error) {
@@ -240,15 +278,20 @@ func migrationTarget() (target *Vault, successor *Vault, vaults VaultRegistry, e
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// While a key is prepared a late deposit waits, so that activateKey meets no
+	// open sweep. Not when it is
+	// what queued withdrawals wait for.
+	lateWaits := firstVaultWithStatus(vaults, VaultStatusPending) >= 0 && !withdrawalsAwaitOldVaults()
+	var best *big.Int
 	for _, want := range []VaultStatus{VaultStatusRetiring, VaultStatusDraining} {
 		for i := range vaults {
-			if vaults[i].Status == want && genFunded(vaults[i].Generation) {
-				target = &vaults[i]
-				break
+			gen := vaults[i].Generation
+			if vaults[i].Status != want || !genFunded(gen) || (lateWaits && holdsLateOnly(&vaults[i])) {
+				continue
 			}
-		}
-		if target != nil {
-			break
+			if o := sweepOrder(&vaults[i]); best == nil || o.Cmp(best) > 0 {
+				target, best = &vaults[i], o
+			}
 		}
 	}
 	for i := range vaults {
@@ -329,7 +372,7 @@ func HandleMigrateVault(chainId uint64, ethProof *AccountProof) (string, error) 
 	var eth *ethSweepPlan
 	if ethProof == nil {
 		if ethBook.Cmp(keep) > 0 {
-			return "", ce.NewContractError(ce.ErrInput, "the ETH sweep is next: send eth_proof (an account proof of the retiring address)")
+			return "", ce.NewContractError(ce.ErrInput, "the ETH sweep is next: send eth_proof (an account proof of the retiring address "+crypto.AddressToHex(retiringAddr)+")")
 		}
 		if len(plans) == 0 {
 			if stuck != "" {

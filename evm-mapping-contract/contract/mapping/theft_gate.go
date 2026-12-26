@@ -154,6 +154,20 @@ func theftProvenNonce(gen uint32) uint64 {
 	return max(n, acked)
 }
 
+// ActiveVaultReported reports whether a theft report names the vault in use: by its
+// nonce, cleared or not, or by a replaced transaction (the ids carry the address).
+// It has to be replaced, whatever an old vault still holds.
+func ActiveVaultReported() bool {
+	vaults, _, activeGen, err := LoadVaultState()
+	i := firstVaultWithStatus(vaults, VaultStatusActive)
+	if err != nil || i < 0 {
+		return false
+	}
+	addr, _ := GenAddress(&vaults[i])
+	return theftProvenNonce(activeGen) > 0 ||
+		strings.Contains(strings.Join(stateList(constants.TheftSubListKey), ","), crypto.AddressToHex(addr))
+}
+
 // theftAckedNonce is the nonce up to which the owner acknowledged generation
 // gen's theft (ok=false: never).
 func theftAckedNonce(gen uint32) (uint64, bool) {

@@ -27,6 +27,12 @@ import (
 
 // ReconcileRetiringVaults applies at most one transition per generation.
 func ReconcileRetiringVaults(chainId uint64) (string, error) {
+	return ReconcileRetiringVaultsHold(chainId, false)
+}
+
+// ReconcileRetiringVaultsHold is ReconcileRetiringVaults; holdPurge leaves out the
+// purge, for a caller that knows of a deposit still to be credited.
+func ReconcileRetiringVaultsHold(chainId uint64, holdPurge bool) (string, error) {
 	height := L1Height()
 	if height == 0 {
 		return "", ce.NewContractError(ce.ErrStateAccess, "retireVault: no L1 header height")
@@ -52,7 +58,7 @@ func ReconcileRetiringVaults(chainId uint64) (string, error) {
 			if genFunded(v.Generation) {
 				v.Status = VaultStatusDraining
 				toDraining = append(toDraining, g)
-			} else if v.InactiveHeight != 0 && height >= v.InactiveHeight && height-v.InactiveHeight >= grace+constants.VaultPurgeMapWindowL1Blocks(chainId) &&
+			} else if !holdPurge && v.InactiveHeight != 0 && height >= v.InactiveHeight && height-v.InactiveHeight >= grace+constants.VaultPurgeMapWindowL1Blocks(chainId) &&
 				!openSweepPays(v) { // SWEEP-INFLIGHT-PURGE: an older sweep to it is still open
 				v.Status = VaultStatusPurged
 				toPurged = append(toPurged, g)
@@ -79,7 +85,8 @@ func ReconcileRetiringVaults(chainId uint64) (string, error) {
 // openSweepPays reports whether an open sweep pays generation v's address: an
 // older generation's sweep built while v was active. Until it settles, v must not
 // purge; once it does, confirmSweep books what it brought to v and v drains again.
-func openSweepPays(v *Vault) bool {
+// With from, only that generation's own sweeps count.
+func openSweepPays(v *Vault, from ...uint32) bool {
 	addr, ok := GenAddress(v)
 	if !ok {
 		return false
@@ -90,7 +97,7 @@ func openSweepPays(v *Vault) bool {
 			continue
 		}
 		var r SweepRecord
-		if json.Unmarshal([]byte(*s), &r) != nil {
+		if json.Unmarshal([]byte(*s), &r) != nil || len(from) > 0 && r.Gen != from[0] {
 			continue
 		}
 		if to, err := crypto.HexToAddress(r.To); err == nil && to == addr {

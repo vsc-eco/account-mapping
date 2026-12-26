@@ -251,15 +251,21 @@ func createKey(_ *string) *string {
 }
 
 //go:wasmexport activateKey
-func activateKey(_ *string) *string {
+func activateKey(input *string) *string {
 	checkOwner()
+	var p struct {
+		StrandSweep bool `json:"strand_sweep"`
+	}
+	if input != nil && *input != "" {
+		ownerInput(input, &p)
+	}
 	// A queue left from before the rotation upgrade is counted a bounded walk
 	// per call; the progress must persist, so this returns rather than aborts.
 	if !mapping.StepQueuedDebitRecount() {
 		out := "counting the withdrawal queue left from before the rotation upgrade (a bounded step per call): call activateKey again"
 		return &out
 	}
-	activated, retired, had, err := mapping.ActivatePendingGeneration(mapping.L1Height())
+	activated, retired, had, err := mapping.ActivatePendingGeneration(mapping.L1Height(), p.StrandSweep)
 	if err != nil {
 		ce.CustomAbort(err)
 	}
@@ -378,10 +384,16 @@ func redriveSweep(input *string) *string {
 }
 
 //go:wasmexport retireVault
-func retireVault(_ *string) *string {
+func retireVault(input *string) *string {
 	checkOperator()
 	assertNotPaused()
-	out, err := mapping.ReconcileRetiringVaults(chainId())
+	var p struct {
+		HoldPurge bool `json:"hold_purge"`
+	}
+	if input != nil && *input != "" {
+		unmarshalParams(input, &p)
+	}
+	out, err := mapping.ReconcileRetiringVaultsHold(chainId(), p.HoldPurge)
 	if err != nil {
 		ce.CustomAbort(err)
 	}
