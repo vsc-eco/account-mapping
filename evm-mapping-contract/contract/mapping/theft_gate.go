@@ -83,10 +83,11 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 	}
 	// A generation is purged only when it is empty, no open sweep pays it and its
 	// deposit window is over: its key can no longer take anything of the bridge's,
-	// so it does not halt the bridge.
-	if v.Status == VaultStatusPurged {
+	// so it does not halt the bridge. Nor
+	// does an empty, replaced one again that a report names (it takes no deposits).
+	if v.Status == VaultStatusPurged || isSupersededStatus(v.Status) && theftProvenNonce(v.Generation) > 0 && !genFunded(v.Generation) {
 		return "", ce.NewContractError(ce.ErrIntent, "reportUnauthorizedSpend: generation "+
-			strconv.FormatUint(uint64(p.Gen), 10)+" is purged and holds nothing of the bridge's")
+			strconv.FormatUint(uint64(p.Gen), 10)+" is replaced and holds nothing of the bridge's")
 	}
 	addr, ok := GenAddress(v)
 	if !ok {

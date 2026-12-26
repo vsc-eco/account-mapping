@@ -132,6 +132,22 @@ var errTokenDestination = ce.NewContractError(ce.ErrInput, "refusing withdrawal 
 // errOwnTransfer refuses a "deposit" sent by the vault itself.
 var errOwnTransfer = ce.NewContractError(ce.ErrInput, "the sender is one of the vault's own addresses: a sweep or a withdrawal to the vault, not a deposit")
 
+// errReportedVault: a deposit at a replaced vault with a proven report is not at the
+// bridge's disposal, so it is not credited.
+var errReportedVault = ce.NewContractError(ce.ErrInput, "this vault was robbed and is replaced: a deposit there is not credited")
+
+// refuse is why the matched vault takes no deposit from sender (nil: it does). A reported
+// vault takes none mined after it was replaced; only a proven report makes it one.
+func (t *depositTargetSet) refuse(sender [20]byte) error {
+	if t.ownAddress(sender) {
+		return errOwnTransfer
+	}
+	if g := t.find(t.matched); g != nil && isSupersededStatus(g.Status) && t.l1 > uint64(g.RetiredHeight) && theftProvenNonce(g.Generation) > 0 {
+		return errReportedVault
+	}
+	return nil
+}
+
 func (t *depositTargetSet) find(a [20]byte) *fundHoldingGen {
 	for i := range t.gens {
 		if t.gens[i].Address == a {

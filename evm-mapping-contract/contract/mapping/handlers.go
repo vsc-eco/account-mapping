@@ -100,8 +100,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		if err != nil {
 			return err
 		}
-		if targets.ownAddress(sender) {
-			return errOwnTransfer
+		if err := targets.refuse(sender); err != nil {
+			return err
 		}
 
 		amount := new(big.Int).SetBytes(amountBytes)
@@ -179,8 +179,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		if err != nil {
 			return err
 		}
-		if targets.ownAddress(sender) {
-			return errOwnTransfer
+		if err := targets.refuse(sender); err != nil {
+			return err
 		}
 
 		amount := new(big.Int).SetBytes(amountBytes)

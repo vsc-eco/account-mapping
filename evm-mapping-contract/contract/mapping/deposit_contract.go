@@ -208,8 +208,8 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	if d.amount.Sign() <= 0 {
 		return ce.NewContractError(ce.ErrInput, "deposit amount must be positive")
 	}
-	if targets.ownAddress(d.sender) {
-		return errOwnTransfer
+	if err := targets.refuse(d.sender); err != nil {
+		return err
 	}
 	// EXPLICIT-1 (owner 12-02, THORChain router model): a recipient that is a
 	// Magi account is an explicit credit, as before. Any other recipient is read

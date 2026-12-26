@@ -39,6 +39,17 @@ func L1Height() uint32 {
 	return uint32(h)
 }
 
+// l1BlocksSinceTip is how many Ethereum blocks (12 s) may have followed the newest stored
+// one by now: a deposit mined before a key change must not look like one after it.
+func l1BlocksSinceTip() uint32 {
+	h := blocklist.GetHeader(blocklist.GetLastHeight())
+	now, ok := blockTime(sdk.GetEnv().Timestamp)
+	if h == nil || !ok || now < h.Timestamp {
+		return 0
+	}
+	return uint32((now - h.Timestamp) / 12)
+}
+
 // RegisteredSymbols lists the registered token symbols (TokenSymbolsKey).
 func RegisteredSymbols() []string {
 	s := sdk.StateGetObject(constants.TokenSymbolsKey)
@@ -283,7 +294,7 @@ func ActivatePendingGeneration(height uint32, strandSweep ...bool) (uint32, uint
 			return 0, 0, false, err
 		}
 		vaults[oldIdx].Status = VaultStatusRetiring
-		vaults[oldIdx].RetiredHeight = height
+		vaults[oldIdx].RetiredHeight = height + l1BlocksSinceTip()
 	}
 	v.Primary = pub
 	v.Status = VaultStatusActive
