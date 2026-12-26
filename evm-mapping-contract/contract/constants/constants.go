@@ -510,6 +510,9 @@ const (
 	CustodyProofKey         = "cp"
 	CreditedDepositBlockKey = "mdb"
 	CustodyCheckOffKey      = "sio"
+	// CustodyResumedKey: the newest stored L1 block when the owner last switched
+	// the check on; a proof at or below it is not judged.
+	CustodyResumedKey = "sir"
 )
 
 // Per-asset custody (C2 for ERC-20s, token_custody.go):

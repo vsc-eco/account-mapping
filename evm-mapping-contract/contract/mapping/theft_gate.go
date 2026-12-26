@@ -81,6 +81,13 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 	if v == nil {
 		return "", ce.NewContractError(ce.ErrInput, "reportUnauthorizedSpend: no generation "+strconv.FormatUint(uint64(p.Gen), 10))
 	}
+	// A generation is purged only when it is empty, no open sweep pays it and its
+	// deposit window is over: its key can no longer take anything of the bridge's,
+	// so it does not halt the bridge.
+	if v.Status == VaultStatusPurged {
+		return "", ce.NewContractError(ce.ErrIntent, "reportUnauthorizedSpend: generation "+
+			strconv.FormatUint(uint64(p.Gen), 10)+" is purged and holds nothing of the bridge's")
+	}
 	addr, ok := GenAddress(v)
 	if !ok {
 		return "", ce.NewContractError(ce.ErrInput, "reportUnauthorizedSpend: the generation has no key address")

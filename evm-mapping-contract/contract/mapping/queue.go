@@ -31,6 +31,11 @@ import (
 // vault is the vault the unmap handler was given (main passes vault(), the TSS
 // key's verified address; zero when there is none, and then nothing issues).
 func submitWithdrawal(q QueuedWithdrawal, vault [20]byte, chainId uint64) (string, error) {
+	// Every withdrawal comes through here: a person's, a router's payout
+	// (unmapFrom), the bot's sendHome and a released return.
+	if err := errVaultHalted(); err != nil {
+		return "", err
+	}
 	// P2 (BTC-C3): every unmap path (ETH, ERC-20, unmapFrom) has debited the
 	// owner just before this call; charge that debit against the asset's
 	// per-Hive-block cap, as the BTC contract charges each unmap at its debit.
@@ -141,11 +146,11 @@ func DrainWithdrawalQueue(chainId uint64, max int) int {
 }
 
 // issuableNow is the pricing header to issue a withdrawal with now, or nil
-// when none can be issued (no vault, paused, MaxInFlightWithdrawals in flight,
+// when none can be issued (no vault, paused, halted, MaxInFlightWithdrawals in flight,
 // a superseded generation's in-flight withdrawals still holding the nonces, no
 // active TSS key, no fresh pricing header).
 func issuableNow(vault [20]byte) *blocklist.EthBlockHeader {
-	if vault == ([20]byte{}) || isPaused() || InFlightWithdrawals() >= constants.MaxInFlightWithdrawals {
+	if vault == ([20]byte{}) || isPaused() || errVaultHalted() != nil || InFlightWithdrawals() >= constants.MaxInFlightWithdrawals {
 		return nil
 	}
 	if withdrawalNoncesHeld() {

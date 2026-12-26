@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"evm-mapping-contract/contract/blocklist"
 	"evm-mapping-contract/contract/constants"
 	ce "evm-mapping-contract/contract/contracterrors"
 	"evm-mapping-contract/contract/mpt"
@@ -115,8 +116,34 @@ func SolvencyHalted() bool {
 	return v != nil && *v != ""
 }
 
+// errVaultHalted refuses a withdrawal while a halt is set: no node signs it, so
+// the money would be debited and stand in a transaction that is never sent.
+func errVaultHalted() error {
+	if TheftHalted() || SolvencyHalted() {
+		return ce.NewContractError(ce.ErrIntent, "withdrawals are stopped: the bridge found its Ethereum vault short or used without permission. "+
+			"Nothing was taken from your balance. They work again when the halt is lifted")
+	}
+	return nil
+}
+
+// custodyProofBlock refuses a custody proof at a block that cannot be judged
+// against today's book: older than the newest credited deposit, or not newer
+// than the block at which the owner last switched the check on.
+func custodyProofBlock(h uint64) error {
+	if d := CreditedDepositBlock(); h < d {
+		return ce.NewContractError(ce.ErrIntent, "proof at block "+strconv.FormatUint(h, 10)+
+			" is older than the newest credited deposit's block "+strconv.FormatUint(d, 10))
+	}
+	if r, ok := stateUint(constants.CustodyResumedKey); ok && h <= r {
+		return ce.NewContractError(ce.ErrIntent, "proof at block "+strconv.FormatUint(h, 10)+
+			" is not newer than block "+strconv.FormatUint(r, 10)+", where the owner switched the custody check on")
+	}
+	return nil
+}
+
 // HandleProveCustody records one generation's proven ETH and, once every
-// fund-holding generation has one at the same header, sets or lifts the halt.
+// fund-holding generation has one at the same header, sets the halt when they
+// are short of the book. Only the owner lifts it (setCustodyCheck).
 func HandleProveCustody(p *ProveCustodyParams) (string, error) {
 	if p == nil || p.Proof == nil {
 		return "", ce.NewContractError(ce.ErrInput, "proveCustody: gen and proof required")
@@ -125,9 +152,8 @@ func HandleProveCustody(p *ProveCustodyParams) (string, error) {
 		return "", ce.NewContractError(ce.ErrIntent, "the custody check is off (setCustodyCheck)")
 	}
 	h := p.Proof.BlockHeight
-	if d := CreditedDepositBlock(); h < d {
-		return "", ce.NewContractError(ce.ErrIntent, "proof at block "+strconv.FormatUint(h, 10)+
-			" is older than the newest credited deposit's block "+strconv.FormatUint(d, 10))
+	if err := custodyProofBlock(h); err != nil {
+		return "", err
 	}
 	gens := FundHoldingGens()
 	var gen *fundHoldingGen
@@ -164,7 +190,7 @@ func HandleProveCustody(p *ProveCustodyParams) (string, error) {
 	}
 	sdk.StateDeleteObject(constants.CustodyProofKey)
 	gap, _ := new(big.Int).SetString(constants.DefaultCustodyGapWei, 10)
-	return custodyVerdict(constants.NativeAsset, h, held, GetSupply(constants.NativeAsset).Active, gap), nil
+	return custodyVerdict(constants.NativeAsset, h, held, GetSupply(constants.NativeAsset).Active, gap)
 }
 
 // SetCustodyCheck is the owner's switch: off refuses custody proofs (ETH and
@@ -172,6 +198,9 @@ func HandleProveCustody(p *ProveCustodyParams) (string, error) {
 func SetCustodyCheck(on bool) {
 	if on {
 		sdk.StateDeleteObject(constants.CustodyCheckOffKey)
+		// What the owner has seen and cleared stays provable for good. Only a
+		// newer block may set the halt again.
+		sdk.StateSetObject(constants.CustodyResumedKey, strconv.FormatUint(blocklist.GetLastHeight(), 10))
 		return
 	}
 	sdk.StateSetObject(constants.CustodyCheckOffKey, "1")
