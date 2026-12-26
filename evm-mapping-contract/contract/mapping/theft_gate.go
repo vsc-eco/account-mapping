@@ -146,6 +146,14 @@ func ClearTheftHalt() {
 	sdk.StateDeleteObject(constants.TheftHaltKey)
 }
 
+// theftProvenNonce is the L1 nonce the newest theft report proved for
+// generation gen, cleared or not (0: none). All numbers below it are spent.
+func theftProvenNonce(gen uint32) uint64 {
+	n, _ := stateUint(constants.TheftEvidencePrefix + strconv.FormatUint(uint64(gen), 10))
+	acked, _ := theftAckedNonce(gen)
+	return max(n, acked)
+}
+
 // theftAckedNonce is the nonce up to which the owner acknowledged generation
 // gen's theft (ok=false: never).
 func theftAckedNonce(gen uint32) (uint64, bool) {
@@ -200,16 +208,20 @@ func stateListAdd(key, item string) {
 // the report cannot be forged without the vault key. Like
 // reportUnauthorizedSpend it moves no funds, is permissionless and is not
 // pause-gated; clearing it is the owner's clearTheftHalt.
-func haltForSubstitutedSpend(kind string, nonce uint64, addr [20]byte, block uint64, why string) {
+//
+// It reports true once the owner has cleared this exact substitution: the number
+// is spent, so the caller closes what waited at it.
+func haltForSubstitutedSpend(kind string, nonce uint64, addr [20]byte, block uint64, why string) bool {
 	id := kind + constants.DirPathDelimiter + crypto.AddressToHex(addr) + constants.DirPathDelimiter + strconv.FormatUint(nonce, 10)
 	// THEFT-CLEAR-REARM-1: the owner cleared this exact substitution already.
 	if s := sdk.StateGetObject(constants.TheftSubPrefix + id); s != nil && *s == "a" {
 		sdk.Log("security|evm-theft-halt|substituted-" + kind + "|acknowledged|addr=" + crypto.AddressToHex(addr) +
 			"|nonce=" + strconv.FormatUint(nonce, 10) + "|block=" + strconv.FormatUint(block, 10))
-		return
+		return true
 	}
 	stateListAdd(constants.TheftSubListKey, id)
 	sdk.StateSetObject(constants.TheftHaltKey, "1")
 	sdk.Log("security|evm-theft-halt|substituted-" + kind + "|addr=" + crypto.AddressToHex(addr) +
 		"|nonce=" + strconv.FormatUint(nonce, 10) + "|block=" + strconv.FormatUint(block, 10) + "|why=" + why)
+	return false
 }

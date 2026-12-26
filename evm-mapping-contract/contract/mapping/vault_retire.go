@@ -121,7 +121,11 @@ func inactiveAnchor(prev, height, grace uint32) uint32 {
 // book is at most one ETH sweep's gas at the current price. The ETH stays at
 // the old address; its book goes to 0 and the gas reserve bears it (BTC: the
 // reserve covers a write-off). Owner or vault operator; pause-gated.
-func HandleWriteOffDust() (string, error) {
+// The owner may write off more once the generation's ETH has been swept: what is
+// still booked then is not at the address, and without this the generation stays
+// funded and no new key can ever be made. The reserve pays, so the owner tops it
+// up first and no holder loses.
+func HandleWriteOffDust(byOwner bool) (string, error) {
 	vaults, _, _, err := LoadVaultState()
 	if err != nil {
 		return "", err
@@ -147,7 +151,9 @@ func HandleWriteOffDust() (string, error) {
 			tokens = tokens || VaultBook(v.Generation, sym).Sign() > 0
 		}
 		dust := VaultBook(v.Generation, constants.NativeAsset)
-		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 {
+		at, swept := ethSweptProofBlock(v.Generation)
+		swept = swept && lastBookedHeight(v.Generation) <= at // no deposit since: that one is there and can be swept
+		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 && !(byOwner && swept) {
 			continue
 		}
 		if getGasReserve().Cmp(dust) < 0 {

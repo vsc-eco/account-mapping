@@ -392,7 +392,8 @@ func retireVault(_ *string) *string {
 func writeOffDust(_ *string) *string {
 	checkOperator()
 	assertNotPaused()
-	out, err := mapping.HandleWriteOffDust()
+	owner := sdk.GetEnvKey("contract.owner")
+	out, err := mapping.HandleWriteOffDust(owner != nil && sdk.GetEnv().Caller.String() == *owner)
 	if err != nil {
 		ce.CustomAbort(err)
 	}

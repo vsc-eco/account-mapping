@@ -855,7 +855,9 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 		// EVM-THEFT-FEE-SUBSTITUTION-BLIND-1: the roll too must stay within the
 		// gas terms the bridge signed; a copy that burns more is a theft.
 		if mismatch := gasSubstitution(ps, parsedTx); mismatch != nil {
-			haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error())
+			if haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error()) {
+				closeSubstitutedSpend(ps)
+			}
 			return nil
 		}
 		if isPaused() {
@@ -881,9 +883,12 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	// authorized into an authorized nonce slot: a theft the count-based
 	// reportUnauthorizedSpend cannot see (the nonce count matches). It used to
 	// be refused here and left at that. Set the theft halt instead (the call
-	// must succeed for the flag to persist); the spend stays open.
+	// must succeed for the flag to persist); the spend stays open until the owner
+	// has cleared it.
 	if mismatch := withdrawalContentMismatch(ps, parsedTx, psTo); mismatch != nil {
-		haltForSubstitutedSpend("withdrawal", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error())
+		if haltForSubstitutedSpend("withdrawal", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error()) {
+			closeSubstitutedSpend(ps)
+		}
 		return nil
 	}
 
@@ -964,6 +969,18 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	finishWithdrawalGas(&settled, userGas, tokenGasFee, cumulative, price, req.BlockHeight, req.TxIndex)
 
 	return nil
+}
+
+// closeSubstitutedSpend closes a withdrawal whose number another transaction
+// spent on L1: it can never be mined, and while it is open every later
+// withdrawal and the next key change wait. Nothing is credited, because the
+// substitute may have paid the receiver. The log names what the owner has to
+// look at.
+func closeSubstitutedSpend(ps *PendingSpend) {
+	DeletePendingSpend(ps.Nonce)
+	SetConfirmedNonce(ps.Nonce + 1)
+	sdk.Log("security|evm-theft-unpaid|nonce=" + strconv.FormatUint(ps.Nonce, 10) + "|from=" + ps.From + "|to=" + ps.To +
+		"|a=" + ps.Asset + "|v=" + ps.Amount.String())
 }
 
 func HandleTransfer(params *TransferParams) error {

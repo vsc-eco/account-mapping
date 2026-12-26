@@ -301,6 +301,11 @@ func HandleMigrateVault(chainId uint64, ethProof *AccountProof) (string, error) 
 	if err := requireSweepKey(gen); err != nil {
 		return "", err
 	}
+	// Numbers a report shows as used on Ethereum are skipped, or what is left
+	// here could never move (THORChain takes the next number from the chain).
+	if n := theftProvenNonce(gen); n > SweepNonce(gen) {
+		setSweepNonce(gen, n)
+	}
 	successorAddr, ok := GenAddress(successor)
 	if !ok {
 		return "", ce.NewContractError(ce.ErrTransaction, "the active generation has no address")
@@ -712,8 +717,12 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 		// the sweep's authorized nonce, on this chain, in a verified header, yet
 		// none of the versions the bridge signed: a substitute the count-based
 		// gate cannot see. Halt (the call succeeds so the flag persists); the
-		// sweep stays open.
-		haltForSubstitutedSpend("sweep", r.Nonce, from, req.BlockHeight, "tx does not match any signed version of the sweep")
+		// sweep stays open until the owner has cleared it. No version of it can
+		// ever be mined, so it is closed then, and what is left at the address goes
+		// with the next migrateVault.
+		if haltForSubstitutedSpend("sweep", r.Nonce, from, req.BlockHeight, "tx does not match any signed version of the sweep") {
+			closeSweep(r)
+		}
 		return nil
 	}
 

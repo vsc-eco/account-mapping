@@ -54,11 +54,11 @@ func submitWithdrawal(q QueuedWithdrawal, vault [20]byte, chainId uint64) (strin
 	if err := checkAndUpdateWithdrawRateLimit(sdk.GetEnv().BlockHeight, q.Asset, decimals, debit); err != nil {
 		return "", err
 	}
-	next := GetPendingNonce()
 	// Nothing waiting: issue now, without writing a queue entry that the same
 	// call would delete (a state write costs RC even when it is undone).
 	if QueueLen() == 0 {
 		if header := issuableNow(vault); header != nil {
+			next := GetPendingNonce()
 			switch out, why := issueQueued(&q, vault, chainId, header, false); out {
 			case queueIssued:
 				return "issued:" + strconv.FormatUint(next, 10), nil
@@ -155,6 +155,19 @@ func issuableNow(vault [20]byte) *blocklist.EthBlockHeader {
 	}
 	if withdrawalNoncesHeld() {
 		return nil
+	}
+	// Numbers a report shows as used on Ethereum are skipped (THORChain takes the
+	// next number from the chain): a withdrawal at one could never be mined and
+	// would hold up all later ones. What is in flight has lower numbers and closes
+	// first.
+	if v, ok := ActiveVault(); ok {
+		if n := theftProvenNonce(v.Generation); n > GetPendingNonce() {
+			if InFlightWithdrawals() > 0 {
+				return nil
+			}
+			SetPendingNonce(n)
+			SetConfirmedNonce(n)
+		}
 	}
 	if requireTssKey() != nil {
 		return nil
