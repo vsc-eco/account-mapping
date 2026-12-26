@@ -600,12 +600,12 @@ const MaxPayoutGasLimit uint64 = 300_000
 // to the same address, its gas paid by the reserve, at most MaxPayoutAttempts
 // sends in all (THORChain LackSigning reschedules up to MaxOutboundAttempts,
 // then swaps back). A held return's swap back keeps the swap's own floor for
-// PayoutFloorFor seconds, then drops 5% a day (nothing waits forever).
+// PayoutFloorFor seconds, then drops 5% a day, down to half of it.
 const (
 	MaxPayoutAttempts = 3
 	PayoutFloorFor    = 24 * 60 * 60
 	// PayoutFloorDays: after the first day the floor drops by 1/PayoutFloorDays
-	// (5%) a day, so after PayoutFloorDays more days it is gone.
+	// (5%) a day, for half of PayoutFloorDays.
 	PayoutFloorDays = 20
 )
 

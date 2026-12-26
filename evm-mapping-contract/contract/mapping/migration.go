@@ -745,9 +745,8 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 	succeeded := items[0].AsUint64() == 1
 	to, _ := crypto.HexToAddress(r.To)
 	if succeeded && r.Kind == sweepKindToken {
-		amt, _ := new(big.Int).SetString(r.Amount, 10)
 		logs, lerr := parseReceiptLogs(receipt)
-		if lerr != nil || !receiptHasTransfer(logs, tx.To, from, to, amt) {
+		if lerr != nil || !receiptHasTransfer(logs, tx.To, from, to) {
 			// A36: status 1 without the transfer (a token that returns false).
 			succeeded = false
 		}
@@ -798,14 +797,17 @@ func bookSweepAtDestination(r *SweepRecord, minedValue string, minedBlock uint64
 	}
 }
 
-func receiptHasTransfer(logs []ParsedLog, token, from, to [20]byte, amt *big.Int) bool {
+// receiptHasTransfer reports whether token moved anything from from to to. The
+// amount is not compared: the call itself is the one the bridge signed, and a
+// token that keeps a fee or rounds logs less than it, although the vault paid.
+func receiptHasTransfer(logs []ParsedLog, token, from, to [20]byte) bool {
 	for _, l := range logs {
 		if l.Address != token || len(l.Topics) < 3 || l.Topics[0] != TransferEventSig || len(l.Data) != 32 {
 			continue
 		}
 		f, ok1 := topicAddress(l.Topics[1])
 		t, ok2 := topicAddress(l.Topics[2])
-		if ok1 && ok2 && f == from && t == to && new(big.Int).SetBytes(l.Data).Cmp(amt) == 0 {
+		if ok1 && ok2 && f == from && t == to && new(big.Int).SetBytes(l.Data).Sign() > 0 {
 			return true
 		}
 	}

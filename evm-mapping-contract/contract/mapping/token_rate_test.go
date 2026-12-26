@@ -150,6 +150,18 @@ func TestRate_BothPoolOrders(t *testing.T) {
 // One update moves the rate by at most 20%, and later ones follow the rest.
 func TestRate_StepsTowardAFarPrice(t *testing.T) {
 	w := rateWorld(t, 1_800_000_000)
+	// The first proof must confirm the owner's rate; until then the fee keeps
+	// the bound of an owner-set rate.
+	if err := w.setRate(1_000_000_000); err == nil || !strings.Contains(err.Error(), "too far from the proven") {
+		t.Fatalf("a first price 44%% off the owner's rate: %v", err)
+	}
+	if fee := tokenGasFee("usdc", big.NewInt(1e18), 3_000_000); fee.Int64() != 1_500_000 || TokenGasRate("usdc").Int64() != 1_800_000_000 {
+		t.Fatalf("unproven rate: fee %s, rate %s", fee, TokenGasRate("usdc"))
+	}
+	w.n += 5
+	if err := w.setRate(1_800_000_000); err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []int64{1_440_000_000, 1_152_000_000, 1_000_000_000, 1_000_000_000} {
 		w.n += 5
 		if err := w.setRate(1_000_000_000); err != nil {
@@ -238,7 +250,7 @@ func TestRate_Refusals(t *testing.T) {
 			return err
 		}, "prove a newer one"},
 		{"the same block again", func(w *migWorld) error {
-			a, sp := w.poolState(pool, 0, slot0For(1_000_000_000))
+			a, sp := w.poolState(pool, 0, slot0For(1_700_000_000))
 			if _, err := updateRate(a, sp); err != nil {
 				return err
 			}
@@ -335,6 +347,9 @@ func feeBridge(t *testing.T, baseFee uint64, users ...string) {
 	if err := SetTokenRateFeed(&SetTokenRateFeedParams{Symbol: "USDC", Pool: trPool}); err != nil {
 		t.Fatal(err)
 	}
+	f, _ := GetTokenRateFeed("USDC") // its first price is proven
+	f.Block = 1
+	putTokenRateFeed("USDC", f)
 	for _, u := range users {
 		IncBalance(u, "USDC", big.NewInt(100_000_000))
 		TrackDeposit("USDC", big.NewInt(100_000_000), new(big.Int))

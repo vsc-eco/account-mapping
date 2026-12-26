@@ -527,8 +527,8 @@ func TestPayout_OnlyTheBotSwapsAHeldReturnBack(t *testing.T) {
 	if GetBalance(constants.PayoutReturnHoldAccount, "eth").Cmp(ps.Amount) != 0 || getHeldReturn(0) == nil {
 		t.Fatal("a refused retry changed the hold")
 	}
-	// After the first day the floor drops 5% a day; after 21 days it is gone
-	// and the bot's own price is used.
+	// After the first day the floor drops 5% a day, down to half of it: the bot's
+	// own price is never enough, the sender's own decision is.
 	day2 := new(big.Int).Div(new(big.Int).Mul(ps.ReturnMin, big.NewInt(19)), big.NewInt(20))
 	if err := poBotRetry(t, 0, "5", rpNow.Add(25*time.Hour)); err == nil {
 		t.Fatal("the refused swap back ran")
@@ -537,11 +537,12 @@ func TestPayout_OnlyTheBotSwapsAHeldReturnBack(t *testing.T) {
 		t.Fatalf("router call %q: want the floor less 5%% (%s) on the second day", call, day2)
 	}
 	ok = true
-	if err := poBotRetry(t, 0, "5", rpNow.Add(21*24*time.Hour+time.Hour)); err != nil {
+	if err := poBotRetry(t, 0, "5", rpNow.Add(400*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(call, `"min_amount_out":"5"`) || !strings.Contains(call, `"recipient":"hive:alice"`) {
-		t.Fatalf("router call %q: want the bot's price once the floor is gone, to alice", call)
+	half := new(big.Int).Div(ps.ReturnMin, big.NewInt(2))
+	if !strings.Contains(call, `"min_amount_out":"`+half.String()+`"`) || !strings.Contains(call, `"recipient":"hive:alice"`) {
+		t.Fatalf("router call %q: want half the floor, to alice", call)
 	}
 	if GetBalance(constants.PayoutReturnHoldAccount, "eth").Sign() != 0 || getHeldReturn(0) != nil {
 		t.Fatal("the return is still held")

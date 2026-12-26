@@ -273,6 +273,9 @@ func holdOwedHome(account, asset string, amount *big.Int) {
 // to the account that paid it (a Magi sender's own withdrawal), and marked
 // refundable when it was to the account's own address.
 func creditWithdrawalRefund(from, to, account, asset string, amount *big.Int, reverted bool) {
+	// One address is one owed record and one place in the bot's list, however
+	// the caller spelled it; sendHome looks under the canonical spelling.
+	account = crypto.CanonicalIdentity(account)
 	evm := strings.HasPrefix(account, evmDIDPrefix)
 	// SENDHOME-REFUNDABLE-STRANGER-1: a refundable balance can be sent home by
 	// anyone (sendHome, so a CEX's refund does not need the CEX), at the
@@ -435,7 +438,18 @@ func sendOwedHome(account string, addr [20]byte, asset string, gasLimit uint64, 
 	if GetBalance(constants.OwedHomeHoldAccount, asset).Cmp(owed) < 0 {
 		return "", ce.NewContractError(ce.ErrStateAccess, "the owed-home hold does not cover "+account)
 	}
-	send := new(big.Int).Sub(owed, ProofFee(asset))
+	// More than the per-block withdrawal cap can never go at once: one cap's
+	// worth goes now, the rest stays owed.
+	part := owed
+	info, _ := TokenBySymbol(asset)
+	decimals := uint8(18)
+	if info != nil {
+		decimals = info.Decimals
+	}
+	if limit := maxWithdrawPerBlock(asset, decimals); limit.Sign() > 0 && part.Cmp(limit) > 0 {
+		part = limit
+	}
+	send := new(big.Int).Sub(part, ProofFee(asset))
 	to := crypto.AddressToHex(addr)
 	var out string
 	var err error
@@ -457,7 +471,7 @@ func sendOwedHome(account string, addr [20]byte, asset string, gasLimit uint64, 
 	if strings.HasPrefix(out, "queued:") {
 		return "", ce.NewContractError(ce.ErrIntent, "the bridge cannot send it now; it stays held and is sent later")
 	}
-	setOwedHome(account, asset, new(big.Int))
-	sdk.Log("sendhome|t=" + to + "|a=" + asset + "|d=" + owed.String() + "|owed=1")
+	setOwedHome(account, asset, new(big.Int).Sub(owed, part))
+	sdk.Log("sendhome|t=" + to + "|a=" + asset + "|d=" + part.String() + "|owed=1")
 	return out, nil
 }

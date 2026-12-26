@@ -52,6 +52,7 @@ func TestTokenRateFeed_OwnerActions(t *testing.T) {
 		t.Fatal("naming the feed changed a price before any proof")
 	}
 	ok("setTokenRateFeed", `{"symbol":"usdc","pool":""}`)
+	refused("setTokenGasRate", `{"symbol":"usdc","rate":"0"}`, "the gas reserve would pay")
 	ok("setTokenGasRate", `{"symbol":"usdc","rate":"1500000000"}`)
 	ok("setProofFee", `{"asset":"usdc","amount":"76000"}`)
 	if tl, err := admin.TimelockFor("setTokenRateFeed"); err != nil || tl != admin.TimelockOperational {

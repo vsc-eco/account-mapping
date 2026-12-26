@@ -410,7 +410,7 @@ func writeOffToken(input *string) *string {
 	checkOwner()
 	assertNotPaused()
 	var p writeOffTokenParams
-	unmarshalParams(input, &p)
+	ownerInput(input, &p)
 	out, err := mapping.HandleWriteOffToken(p.Gen, p.Symbol)
 	if err != nil {
 		ce.CustomAbort(err)
@@ -426,7 +426,7 @@ func retryTokenSweep(input *string) *string {
 	checkOwner()
 	assertNotPaused()
 	var p writeOffTokenParams
-	unmarshalParams(input, &p)
+	ownerInput(input, &p)
 	out, err := mapping.HandleRetryTokenSweep(p.Gen, p.Symbol)
 	if err != nil {
 		ce.CustomAbort(err)
@@ -869,13 +869,21 @@ func getInfo(input *string) *string {
 // W4 Cluster C — propose / execute / cancel / expireProposal wasmexports.
 // -----------------------------------------------------------------------------
 
+// ownerInput reads what the owner's signers were shown: each field named once.
+func ownerInput(input *string, req interface{}) {
+	if input != nil {
+		if err := admin.NamedOnce(*input); err != nil {
+			ce.CustomAbort(ce.NewContractError(ce.ErrInput, err.Error()))
+		}
+	}
+	unmarshalParams(input, req)
+}
+
 //go:wasmexport propose
 func propose(input *string) *string {
 	checkOwner()
 	var req admin.ProposeRequest
-	if input != nil {
-		json.Unmarshal([]byte(*input), &req)
-	}
+	ownerInput(input, &req)
 	payload, err := admin.DecodePayloadHex(req.PayloadHex)
 	if err != nil {
 		ce.CustomAbort(ce.NewContractError(ce.ErrInvalidHex, "payload_hex invalid"))
@@ -898,9 +906,7 @@ func propose(input *string) *string {
 func execute(input *string) *string {
 	checkOwner()
 	var req admin.IdRequest
-	if input != nil {
-		json.Unmarshal([]byte(*input), &req)
-	}
+	ownerInput(input, &req)
 	env := sdk.GetEnv()
 	pp, err := admin.ExecuteValidated(req.ProposalId, env.BlockHeight, env.Caller.String())
 	if err != nil {
@@ -914,9 +920,7 @@ func execute(input *string) *string {
 func cancel(input *string) *string {
 	checkOwner()
 	var req admin.IdRequest
-	if input != nil {
-		json.Unmarshal([]byte(*input), &req)
-	}
+	ownerInput(input, &req)
 	env := sdk.GetEnv()
 	if err := admin.Cancel(req.ProposalId, env.Caller.String()); err != nil {
 		ce.CustomAbort(ce.NewContractError(ce.ErrInput, err.Error()))
@@ -1031,7 +1035,7 @@ func dispatchAdmin(action string, payload []byte) {
 	// setVault was removed (A18): the vault is the TSS primary key's address.
 
 	case "setVerifierContract":
-		assertNotPaused()
+		// Allowed while paused.
 		var p struct {
 			ContractId string `json:"contract_id"`
 		}
@@ -1046,16 +1050,11 @@ func dispatchAdmin(action string, payload []byte) {
 		if p.ContractId == "" {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "verifier contract_id must be non-empty"))
 		}
-		// MED-134 (m59 F7): swapping the verifier instantly re-points every
-		// header read at a new contract whose block heights need not match the
-		// old one. Any in-flight withdrawal (its confirmSpend proof binds to a
-		// height anchored under the OLD verifier) would become unconfirmable.
-		// Refuse the swap while a withdrawal is pending so the operator must
-		// first drain/expire the queue. RP-11: queued withdrawals count too,
-		// they will be issued against the verifier's headers.
-		if mapping.HasQueuedOrPendingWithdrawal() {
-			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setVerifierContract: withdrawal pending — drain/expire before swapping verifier"))
-		}
+		// Allowed while withdrawals are open (MED-134 refused it): the
+		// verifier can be replaced at any time, also one that stopped.
+		// Withdrawals stay confirmable: the new verifier follows
+		// the same Ethereum chain and stores any older block on demand
+		// (attestHeaders, submitHeaders).
 		sdk.StateSetObject(constants.VerifierContractIdKey, p.ContractId)
 
 	case "createKey":
@@ -1205,7 +1204,7 @@ func dispatchAdmin(action string, payload []byte) {
 
 	case "setTokenGasRate":
 		// A11: the price of 1 ETH in a registered token's smallest units, so
-		// an ERC-20 withdrawal pays its L1 gas in the token; 0 removes it. The
+		// an ERC-20 withdrawal pays its L1 gas in the token; it is never removed. The
 		// fee it sets is at most half the token's minimum withdrawal.
 		var p struct {
 			Symbol string `json:"symbol"`
@@ -1223,6 +1222,9 @@ func dispatchAdmin(action string, payload []byte) {
 		}
 		if mapping.HasTokenRateFeed(p.Symbol) {
 			ce.CustomAbort(ce.NewContractError(ce.ErrIntent, "setTokenGasRate: "+p.Symbol+"'s rate is proven from its price feed (setTokenRateFeed): remove the feed to set it by hand"))
+		}
+		if rate.Sign() == 0 {
+			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setTokenGasRate: without a rate the gas reserve would pay every "+p.Symbol+" withdrawal's gas"))
 		}
 		mapping.SetTokenGasRate(p.Symbol, rate)
 

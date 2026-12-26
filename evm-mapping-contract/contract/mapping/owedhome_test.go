@@ -218,6 +218,42 @@ func TestOwedHome_BelowItsProofFeeIsKeptAsFee(t *testing.T) {
 	ethInvariant(t, "after the send")
 }
 
+// An owed amount above the per-block withdrawal cap goes home in parts.
+func TestOwedHome_AboveTheBlockCapGoesInParts(t *testing.T) {
+	_, did, addr := ohSender()
+	rpBridge(t, ethWei(20), did, "hive:keeper")
+	SetRelayer("hive:keeper")
+	SetProofFee("eth", big.NewInt(2e15))
+	sdk.StateSetObject(constants.MaxWithdrawPerBlockPrefix+"eth", "20000000000000000") // 0.02
+	ohHold(did, big.NewInt(5e16))
+	for i, left := range []int64{3e16, 1e16, 0} {
+		as(t, "hive:keeper", rpNow)
+		sdk.StateDeleteObject(constants.WithdrawBlockAccPrefix + "eth") // the next block
+		if out, err := HandleSendHome("address="+addr+"&asset=eth&owed=1", [20]byte{1}, 1); err != nil || !strings.HasPrefix(out, "issued:") {
+			t.Fatalf("part %d: %q %v", i, out, err)
+		}
+		if got := getOwedHome(did, "eth"); got.Cmp(big.NewInt(left)) != 0 || GetBalance(constants.OwedHomeHoldAccount, "eth").Cmp(got) != 0 {
+			t.Fatalf("part %d: owed %s hold %s, want %d", i, got, GetBalance(constants.OwedHomeHoldAccount, "eth"), left)
+		}
+		ethInvariant(t, "after a part")
+	}
+}
+
+// One address is one owed record and one place in the bot's list, however a
+// contract spelled it.
+func TestOwedHome_OneRecordPerAddress(t *testing.T) {
+	_, did, _ := ohSender()
+	sdk.ResetStubState()
+	defer sdk.ResetStubState()
+	head, hexa := did[:len(did)-40], did[len(did)-40:]
+	for i := 0; i < 5; i++ {
+		creditWithdrawalRefund(rtRouter, "0x00000000000000000000000000000000000000e9", head+strings.ToUpper(hexa[:i*8])+hexa[i*8:], "eth", big.NewInt(1e16), false)
+	}
+	if l := owedHomeList(); len(l) != 1 || getOwedHome(did, "eth").Cmp(big.NewInt(5e16)) != 0 {
+		t.Fatalf("list %v, owed %s", l, getOwedHome(did, "eth"))
+	}
+}
+
 // An owed send that reverts on Ethereum comes back to the hold, owed again;
 // after MaxOwedHomeReverts it stays held but leaves the bot's list (so the
 // keeper does not burn it in gas), and a hand-made sendHome still sends it.

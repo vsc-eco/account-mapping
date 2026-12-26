@@ -932,11 +932,11 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	price := effectiveGasPrice(parsedTx, header.BaseFeePerGas)
 	if paid && ps.Asset != constants.NativeAsset {
 		// A36: a token that returns false instead of reverting leaves status 1
-		// with nothing moved. Paid only with its Transfer of the amount from the
-		// vault to the recipient.
+		// with nothing moved. Paid only with its Transfer from the vault to
+		// the recipient.
 		tokenAddr, _ := crypto.HexToAddress(ps.TokenAddress)
 		logs, _ := parseReceiptLogs(receiptBytes) // unparsable: no logs, not paid
-		paid = receiptHasTransfer(logs, tokenAddr, snapshottedVault, psTo, ps.Amount)
+		paid = receiptHasTransfer(logs, tokenAddr, snapshottedVault, psTo)
 	}
 
 	if paid {

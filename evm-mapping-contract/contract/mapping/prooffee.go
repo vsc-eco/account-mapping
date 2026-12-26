@@ -112,7 +112,7 @@ func SetTokenGasRate(symbol string, rate *big.Int) {
 // With an owner-set rate it is at most half the token's minimum withdrawal (as
 // the proving fee is bounded), so a stale or wrong rate cannot take more; above
 // that the reserve carries the rest, as it carried all of it before. A proven
-// rate (HasTokenRateFeed) needs no such bound, and it made the reserve pay for
+// rate (a feed with at least one proof) needs no such bound, and it made the reserve pay for
 // every payout in a gas spike: the fee is then what the gas costs, as an ETH
 // payout's is, within the withdrawal's max_fee.
 func tokenGasFee(symbol string, gasWei *big.Int, minWithdrawal int64) *big.Int {
@@ -121,7 +121,7 @@ func tokenGasFee(symbol string, gasWei *big.Int, minWithdrawal int64) *big.Int {
 		return new(big.Int)
 	}
 	fee := weiInToken(gasWei, rate)
-	if HasTokenRateFeed(symbol) {
+	if feed, _ := GetTokenRateFeed(symbol); feed.Block > 0 {
 		return fee
 	}
 	return minBig(fee, big.NewInt(minWithdrawal/2))
