@@ -69,6 +69,11 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 	if isPaused() {
 		return ce.NewContractError(ce.ErrIntent, "contract is paused")
 	}
+	// A swap runs inside this call. A posting key, or contracts in between (the call
+	// depth), made it fail and turned it into a refund.
+	if env := sdk.GetEnv(); env.Caller.String() != env.Sender.Address.String() || checkAuth(env) != nil {
+		return ce.NewContractError(ce.ErrNoPermission, "map is called directly, with the caller's active key")
+	}
 	targets := newDepositTargets(vaultAddress)
 	if len(targets.gens) == 0 {
 		return ce.NewContractError(ce.ErrInitialization, "vault address not configured")
@@ -817,7 +822,7 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	if parsedTx.Nonce != ps.Nonce {
 		return ce.NewContractError(ce.ErrTransaction, "tx nonce does not match pending spend")
 	}
-	if parsedTx.ChainId != chainId {
+	if parsedTx.ChainId != chainId && parsedTx.ChainId != 0 { // 0: signed for any chain, so for this one too
 		return ce.NewContractError(ce.ErrTransaction, "tx chain id does not match contract chain id")
 	}
 

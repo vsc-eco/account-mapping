@@ -735,7 +735,7 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 	if err != nil {
 		return ce.Prepend(err, "parse proven tx")
 	}
-	if tx.Nonce != r.Nonce || tx.ChainId != chainId {
+	if tx.Nonce != r.Nonce || tx.ChainId != chainId && tx.ChainId != 0 {
 		return ce.NewContractError(ce.ErrTransaction, "tx nonce or chain does not match the sweep")
 	}
 	vaults, _, _, err := LoadVaultState()

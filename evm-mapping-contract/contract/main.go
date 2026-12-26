@@ -486,7 +486,7 @@ func unmapETH(input *string) *string {
 	return &status // RP-11: "issued:{nonce}" or "queued:{seq}"
 }
 
-// sendHome: anyone (paying the RC) returns an Ethereum address's refundable funds of
+// sendHome: the bridge's bot or the address itself returns its refundable funds of
 // one asset to that address: a deposit that fell back to its sender's own account
 // (no usable instruction, an ERC-20 transfer, a swap that did not run) or a
 // contract's withdrawal for it that came back. Input: "address=0x...&asset=eth".

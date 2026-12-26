@@ -534,20 +534,22 @@ func computeTxSighash(raw []byte, tx *ParsedTx) []byte {
 	if err != nil || len(items) < 9 {
 		return crypto.Keccak256(raw)
 	}
-	chainIdBytes := rlp.EncodeUint64(tx.ChainId)
 	empty := rlp.EncodeBytes(nil)
-	unsigned := rlp.EncodeList(
+	unsigned := [][]byte{
 		rlp.EncodeBytes(items[0].AsBytes()), // nonce
 		rlp.EncodeBytes(items[1].AsBytes()), // gasPrice
 		rlp.EncodeBytes(items[2].AsBytes()), // gas
 		rlp.EncodeBytes(items[3].AsBytes()), // to
 		rlp.EncodeBytes(items[4].AsBytes()), // value
 		rlp.EncodeBytes(items[5].AsBytes()), // data
-		chainIdBytes,                        // chainId
+		rlp.EncodeUint64(tx.ChainId),        // chainId
 		empty,                               // 0
 		empty,                               // 0
-	)
-	return crypto.Keccak256(unsigned)
+	}
+	if tx.ChainId == 0 {
+		unsigned = unsigned[:6] // before EIP-155: no chain named
+	}
+	return crypto.Keccak256(rlp.EncodeList(unsigned...))
 }
 
 func parseReceiptLogs(receiptRLP []byte) ([]ParsedLog, error) {

@@ -333,24 +333,18 @@ func TestOwedHome_OverflowRefillsTheList(t *testing.T) {
 	}
 }
 
-// A plain sendHome a contract makes for someone's deposit is not a payout: a
-// contract in between does not let a stranger charge the no-refund fee.
-func TestOwedHome_ContractCalledPlainSendHomeIsNotAPayout(t *testing.T) {
+// A contract cannot send the refund of another address home.
+func TestOwedHome_ContractCannotSendSomebodysRefund(t *testing.T) {
 	_, did, addr := ohSender()
 	rpBridge(t, ethWei(20), did, "hive:keeper")
 	SetRelayer("hive:keeper") // the bridge's bot
-	SetETHGasLimit(60_000)
 	markRefundable(did, "eth", big.NewInt(2e16))
 	asContract(t, "contract:vsc1griefer", "hive:mallory", rpNow)
-	if out, err := HandleSendHome("address="+addr+"&asset=eth", [20]byte{1}, 1); err != nil || !strings.HasPrefix(out, "issued:") {
-		t.Fatalf("%q %v", out, err)
+	if out, err := HandleSendHome("address="+addr+"&asset=eth", [20]byte{1}, 1); err == nil {
+		t.Fatalf("sent: %q", out)
 	}
-	_, maxWei, _ := safeGasFee(60_000, 1e9, 2, 2_000_000_000)
-	if got := new(big.Int).Sub(big.NewInt(2e16), GetPendingSpend(0).Amount); got.Cmp(maxWei) != 0 {
-		t.Fatalf("charged %s up front, want the refundable maximum %s (user-withdrawal terms)", got, maxWei)
-	}
-	if v := sdk.StateGetObject(gasReserveExtraKey(0)); v != nil {
-		t.Fatalf("recorded as a payout (gx-0 = %s)", *v)
+	if got := getRefundable(did, "eth"); got.Cmp(big.NewInt(2e16)) != 0 {
+		t.Fatalf("refund mark %s", got)
 	}
 }
 

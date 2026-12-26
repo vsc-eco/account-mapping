@@ -17,8 +17,8 @@ import (
 // default (a deposit with no usable instruction, an ERC-20 deposit, a deposit
 // swap that did not run, a contract's withdrawal for a user that came back) are
 // recorded as refundable. That account has no RC unless it holds HBD, so its
-// owner may be unable to move them. sendHome, which anyone may call and pay the
-// RC for, returns them to the address itself on Ethereum. The destination is the
+// owner may be unable to move them. sendHome, which the bridge's bot (or the
+// address itself) calls, returns them to the address on Ethereum. The destination is the
 // address and the amount is capped at what was recorded, so it moves nobody's
 // funds anywhere else. A CEX withdrawal (no calldata) goes back to the address it
 // came from, as a refund goes back to the sender on THORChain.
@@ -356,14 +356,13 @@ func HandleSendHome(input string, vaultAddress [20]byte, chainId uint64) (string
 		asset = constants.NativeAsset
 	}
 	account := crypto.AddressToDID(addr)
+	// Only the bridge's bot (a registered relayer) or the address itself sends a
+	// refund: the caller picks the moment, and with it the gas price, and an owed
+	// one's gas_limit; the refund pays both.
+	if c := sdk.GetEnv().Caller.String(); !IsWhitelistedRelayer(c) && !crypto.SameIdentity(c, account) {
+		return "", ce.NewContractError(ce.ErrNoPermission, "a refund is sent by the bridge's bot or by its address")
+	}
 	if params.Get("owed") == "1" {
-		// Only the bridge's bot (a registered relayer) or the address itself
-		// sends an owed refund: the caller picks its gas_limit, which the refund
-		// pays, so a stranger must not (burning it, or a limit too low for a
-		// contract wallet to accept it).
-		if c := sdk.GetEnv().Caller.String(); !IsWhitelistedRelayer(c) && !crypto.SameIdentity(c, account) {
-			return "", ce.NewContractError(ce.ErrNoPermission, "an owed refund is sent by the bridge's bot or by its address")
-		}
 		// gas_limit (ETH): what the address needs to receive (a contract wallet
 		// needs more than a transfer); at most MaxPayoutGasLimit (unmapETH).
 		var gasLimit uint64

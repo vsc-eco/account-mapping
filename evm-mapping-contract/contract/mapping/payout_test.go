@@ -182,9 +182,7 @@ func TestPayout_OwnWithdrawalKeepsItsRefund(t *testing.T) {
 }
 
 // sendHome of what a swap owes home is a payout: the expected fee and nothing
-// refunded to the Magi account afterwards. A plain sendHome (anyone may make
-// one for a deposit that fell back to its sender) keeps the user-withdrawal
-// terms: a stranger must not charge the depositor a no-refund fee.
+// refunded to the Magi account afterwards. A plain sendHome keeps the user-withdrawal terms.
 func TestPayout_SendHomeIsAPayout(t *testing.T) {
 	addr, _ := crypto.HexToAddress("0x00000000000000000000000000000000000000e2")
 	holderAddr := crypto.AddressToHex(addr)
@@ -212,11 +210,12 @@ func TestPayout_SendHomeIsAPayout(t *testing.T) {
 	}
 	ethInvariant(t, "after settlement")
 
-	// A plain sendHome by a stranger: prepaid at the maximum, the unused part
+	// A plain sendHome: prepaid at the maximum, the unused part
 	// back to the depositor's account, as before PAYOUT-1.
 	rpBridge(t, ethWei(20), holder, "hive:keeper")
 	SetETHGasLimit(60_000)
 	markRefundable(holder, "eth", big.NewInt(2e16))
+	SetRelayer("hive:keeper")
 	as(t, "hive:keeper", rpNow)
 	if out, err := HandleSendHome("address="+holderAddr+"&asset=eth", [20]byte{1}, 1); err != nil || !strings.HasPrefix(out, "issued:") {
 		t.Fatalf("plain sendHome: %q %v", out, err)
