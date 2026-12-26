@@ -98,22 +98,25 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 	}
 	auth := authorizedNonceCount(v)
 	// Code at the address is a delegation (EIP-7702) only its key can sign, and the
-	// bridge never does, so it is reported like an unauthorized transaction. The
-	// code stays, so it counts until the owner's first clear.
-	_, cleared := theftAckedNonce(p.Gen)
-	code = code && !cleared
-	if nonce <= auth && !code {
+	// bridge never does, so it is reported like an unauthorized transaction. That
+	// is evidence once per vault: an old proof, or another code, says nothing new.
+	seen := sdk.StateGetObject(constants.TheftCodePrefix + strconv.FormatUint(uint64(p.Gen), 10))
+	newCode := code != "" && seen == nil
+	if nonce <= auth && !newCode {
 		return "", ce.NewContractError(ce.ErrIntent, "no unauthorized spend: proven nonce "+
 			strconv.FormatUint(nonce, 10)+" <= authorized "+strconv.FormatUint(auth, 10))
 	}
 	// THEFT-CLEAR-REARM-1: a theft the owner already cleared stays provable for
 	// good (L1 nonces never go back). Only a nonce above the acknowledged level
 	// is new evidence.
-	if acked, ok := theftAckedNonce(p.Gen); ok && nonce <= acked {
+	if acked, ok := theftAckedNonce(p.Gen); ok && nonce <= acked && !newCode {
 		return "", ce.NewContractError(ce.ErrIntent, "no new unauthorized spend: proven nonce "+
 			strconv.FormatUint(nonce, 10)+" <= the theft the owner acknowledged at "+strconv.FormatUint(acked, 10))
 	}
 	recordTheftEvidence(p.Gen, nonce)
+	if newCode {
+		sdk.StateSetObject(constants.TheftCodePrefix+strconv.FormatUint(uint64(p.Gen), 10), code)
+	}
 	sdk.StateSetObject(constants.TheftHaltKey, "1")
 	sdk.Log("security|evm-theft-halt|gen=" + strconv.FormatUint(uint64(p.Gen), 10) + "|addr=" + crypto.AddressToHex(addr) +
 		"|nonce=" + strconv.FormatUint(nonce, 10) + "|authorized=" + strconv.FormatUint(auth, 10) +
@@ -138,6 +141,7 @@ func TheftHalted() bool {
 // from the same theft; a further theft (a higher nonce, another substitution)
 // still halts.
 func ClearTheftHalt() {
+	reported := ActiveVaultReported()
 	for _, g := range stateList(constants.TheftEvidenceListKey) {
 		if e, ok := stateUint(constants.TheftEvidencePrefix + g); ok {
 			if a, had := stateUint(constants.TheftAckPrefix + g); !had || e > a {
@@ -152,6 +156,11 @@ func ClearTheftHalt() {
 	}
 	sdk.StateDeleteObject(constants.TheftSubListKey)
 	sdk.StateDeleteObject(constants.TheftHaltKey)
+	// The vault in use keeps its mark after the clear, and nodes
+	// and bot let no sweep into it through until another key is active.
+	if _, _, gen, err := LoadVaultState(); reported && err == nil {
+		sdk.StateSetObject(constants.TheftEvidencePrefix+strconv.FormatUint(uint64(gen), 10), strconv.FormatUint(max(theftProvenNonce(gen), 1), 10))
+	}
 }
 
 // theftProvenNonce is the L1 nonce the newest theft report proved for

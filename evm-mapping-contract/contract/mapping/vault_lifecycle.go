@@ -264,10 +264,10 @@ func ActivatePendingGeneration(height uint32, strandSweep ...bool) (uint32, uint
 		// DR1-STALL (devnet 11-11): a sweep pays the generation that was active when
 		// it was built, and nodes and bot let only a sweep to the active one through.
 		// Activating while one is open leaves it unsigned for good. NN#3 looks at
-		// createKey only; a late deposit can open one after that. Not while a theft
-		// from the active vault halts the bridge (no node signs a sweep into it), nor
+		// createKey only; a late deposit can open one after that. Not when a theft
+		// report names the active vault (no node signs a sweep into it), nor
 		// when the owner says so: a sweep whose old key lost its holders never settles.
-		if (len(strandSweep) == 0 || !strandSweep[0]) && !(TheftHalted() && ActiveVaultReported()) && openSweepPays(&vaults[oldIdx]) {
+		if (len(strandSweep) == 0 || !strandSweep[0]) && !ActiveVaultReported() && openSweepPays(&vaults[oldIdx]) {
 			return 0, 0, false, ce.NewContractError(ce.ErrTransaction,
 				"cannot activate generation "+strconv.FormatUint(uint64(v.Generation), 10)+
 					": an older generation's migration sweep to generation "+strconv.FormatUint(uint64(activeGen), 10)+

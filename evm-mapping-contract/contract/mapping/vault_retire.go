@@ -128,8 +128,8 @@ func inactiveAnchor(prev, height, grace uint32) uint32 {
 // book is at most one ETH sweep's gas at the current price. The ETH stays at
 // the old address; its book goes to 0 and the gas reserve bears it (BTC: the
 // reserve covers a write-off). Owner or vault operator; pause-gated.
-// The owner may write off more once the generation's ETH has been swept: what is
-// still booked then is not at the address, and without this the generation stays
+// The owner may write off more once the generation's ETH has been swept, or a
+// report for it is proven: what is still booked then is not at the address, and without this the generation stays
 // funded and no new key can ever be made. The reserve pays, so the owner tops it
 // up first and no holder loses.
 func HandleWriteOffDust(ownerGen *uint32) (string, error) {
@@ -159,7 +159,7 @@ func HandleWriteOffDust(ownerGen *uint32) (string, error) {
 		}
 		dust := VaultBook(v.Generation, constants.NativeAsset)
 		_, swept := ethSweptProofBlock(v.Generation)
-		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 && !(swept && ownerGen != nil && *ownerGen == v.Generation) {
+		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 && !((swept || theftProvenNonce(v.Generation) > 0) && ownerGen != nil && *ownerGen == v.Generation) {
 			continue
 		}
 		if getGasReserve().Cmp(dust) < 0 {
@@ -195,11 +195,11 @@ func HandleRetryTokenSweep(gen uint32, symbol string) (string, error) {
 
 // HandleWriteOffToken writes off a token a superseded generation can no longer
 // transfer: its sweep reverted MaxSweepReverts times (for example a token that
-// blocklisted the address). Owner only. The tokens stay at the old address and
+// blocklisted the address), or a report for it is proven. Owner only. The tokens stay at the old address and
 // the custody drops by the book: the shortfall against what users hold is a
 // loss the owner has to cover, and the log says so.
 func HandleWriteOffToken(gen uint32, symbol string) (string, error) {
-	if sweepReverts(gen, symbol) < MaxSweepReverts {
+	if sweepReverts(gen, symbol) < MaxSweepReverts && theftProvenNonce(gen) == 0 {
 		return "", ce.NewContractError(ce.ErrIntent, "token "+symbol+" has not reverted "+strconv.Itoa(MaxSweepReverts)+" times for this generation")
 	}
 	if hasOpenSweep(gen) {

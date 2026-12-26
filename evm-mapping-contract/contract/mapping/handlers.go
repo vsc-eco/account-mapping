@@ -854,16 +854,18 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	if ps.Rolled && parsedTx.To == snapshottedVault && new(big.Int).SetBytes(parsedTx.Value).Sign() == 0 {
 		// EVM-THEFT-FEE-SUBSTITUTION-BLIND-1: the roll too must stay within the
 		// gas terms the bridge signed; a copy that burns more is a theft.
-		if mismatch := gasSubstitution(ps, parsedTx); mismatch != nil {
-			if haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error()) {
-				closeSubstitutedSpend(ps)
-			}
+		// Once the owner has cleared it the value goes back all the same (this
+		// transaction paid nobody), the gas does not.
+		mismatch := gasSubstitution(ps, parsedTx)
+		if mismatch != nil && !haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error()) {
 			return nil
 		}
 		if isPaused() {
 			return errRefundWhilePaused
 		}
-		settleRollGas(ps, parsedTx, header.BaseFeePerGas)
+		if mismatch == nil {
+			settleRollGas(ps, parsedTx, header.BaseFeePerGas)
+		}
 		refundDroppedWithdrawal(ps, chainId)
 		DeletePendingSpend(confirmedNonce)
 		SetConfirmedNonce(confirmedNonce + 1)
@@ -2305,6 +2307,19 @@ func HandleClearNonce(chainId uint64, proof L1ProofOfDrop) error {
 	ps := GetPendingSpend(confirmedNonce)
 	if ps == nil {
 		return ce.NewContractError(ce.ErrTransaction, "no pending nonce to clear", "clearNonce")
+	}
+	// A number can be used up on Ethereum without a
+	// transaction of the vault's: no receipt proves this payment's end then, and the
+	// later ones wait. A cleared theft report above its number shows it is spent. The
+	// proposal names the number: the head may have moved on since.
+	if proof.Type == L1ProofTypeTheftCleared {
+		if g, ok := SpendGen(ps); ok {
+			if acked, _ := theftAckedNonce(g.Generation); acked > ps.Nonce && proof.TxNonce == ps.Nonce {
+				closeSubstitutedSpend(ps)
+				return nil
+			}
+		}
+		return ce.NewContractError(ce.ErrTransaction, "no cleared theft report shows that this number is spent", "clearNonce")
 	}
 	// L1-proof-of-drop gate: clearNonce previously had no proof anchor at
 	// all. Verify the proof binds the cleared nonce to a reverted-receipt

@@ -190,32 +190,35 @@ func ProvenAccount(p *AccountProof, addr [20]byte) (uint64, *big.Int, error) {
 	return nonce, balance, err
 }
 
-// provenAccountCode is ProvenAccount, and whether the address has code.
-func provenAccountCode(p *AccountProof, addr [20]byte) (nonce uint64, balance *big.Int, code bool, err error) {
+// provenAccountCode is ProvenAccount, and the hash of the address's code ("": none).
+func provenAccountCode(p *AccountProof, addr [20]byte) (nonce uint64, balance *big.Int, code string, err error) {
 	header := blocklist.GetHeader(p.BlockHeight)
 	if header == nil {
-		return 0, nil, false, ErrBlockNotFound
+		return 0, nil, "", ErrBlockNotFound
 	}
 	raw, err := base64.StdEncoding.DecodeString(p.Proof)
 	if err != nil || len(raw) == 0 {
-		return 0, nil, false, ce.NewContractError(ce.ErrInput, "account_proof must be base64 (concatenated state-trie nodes)")
+		return 0, nil, "", ce.NewContractError(ce.ErrInput, "account_proof must be base64 (concatenated state-trie nodes)")
 	}
 	val, err := mpt.VerifyProof(header.StateRoot, crypto.Keccak256(addr[:]), splitProofNodes(raw))
 	if err != nil {
-		return 0, nil, false, ce.Prepend(err, "account proof")
+		return 0, nil, "", ce.Prepend(err, "account proof")
 	}
 	if len(val) == 0 {
-		return 0, new(big.Int), false, nil
+		return 0, new(big.Int), "", nil
 	}
 	items, err := rlp.DecodeList(val)
 	if err != nil || len(items) != 4 {
-		return 0, nil, false, ce.NewContractError(ce.ErrInput, "account proof: not an account record")
+		return 0, nil, "", ce.NewContractError(ce.ErrInput, "account proof: not an account record")
 	}
 	nonce, err = items[0].AsUint64Checked()
 	if err != nil {
-		return 0, nil, false, ce.NewContractError(ce.ErrInput, "account proof: bad nonce")
+		return 0, nil, "", ce.NewContractError(ce.ErrInput, "account proof: bad nonce")
 	}
-	return nonce, new(big.Int).SetBytes(items[1].AsBytes()), string(items[3].AsBytes()) != string(crypto.Keccak256(nil)), nil
+	if h := items[3].AsBytes(); string(h) != string(crypto.Keccak256(nil)) {
+		code = hex.EncodeToString(h)
+	}
+	return nonce, new(big.Int).SetBytes(items[1].AsBytes()), code, nil
 }
 
 func lastBookedKey(gen uint32) string {
@@ -336,6 +339,9 @@ func HandleMigrateVault(chainId uint64, ethProof *AccountProof) (string, error) 
 	}
 	if successor == nil {
 		return "", ce.NewContractError(ce.ErrTransaction, "no active successor vault to migrate into")
+	}
+	if ActiveVaultReported() {
+		return "", ce.NewContractError(ce.ErrTransaction, "a theft report names the active vault: activate a new key first, nothing is swept into this one")
 	}
 	// No funds move into the successor until its key has been handed on by a
 	// reshare since its keygen (BTC migrateVault; TssGetKey field 5).

@@ -428,7 +428,7 @@ func VaultInfoJSON() string {
 						g.Books[asset] = b.String()
 					}
 				}
-				n := SweepNonce(v.Generation)
+				n := max(SweepNonce(v.Generation), theftProvenNonce(v.Generation)) // the next one (HandleMigrateVault)
 				g.SweepNonce = &n
 			}
 			info.Generations = append(info.Generations, g)

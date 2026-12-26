@@ -494,6 +494,9 @@ const TheftEvidencePrefix = "the" + DirPathDelimiter
 const TheftEvidenceListKey = "thel"
 const TheftAckPrefix = "tha" + DirPathDelimiter
 const TheftSubPrefix = "ths" + DirPathDelimiter
+
+// TheftCodePrefix+<gen> = the hash of the code reported at its address.
+const TheftCodePrefix = "thc" + DirPathDelimiter
 const TheftSubListKey = "thsl"
 
 // C2 custody proof (the THORChain solvency check for the EVM bridge's ETH):
