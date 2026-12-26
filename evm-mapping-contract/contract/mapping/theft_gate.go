@@ -92,12 +92,17 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 	if !ok {
 		return "", ce.NewContractError(ce.ErrInput, "reportUnauthorizedSpend: the generation has no key address")
 	}
-	nonce, _, err := ProvenAccount(p.Proof, addr)
+	nonce, _, code, err := provenAccountCode(p.Proof, addr)
 	if err != nil {
 		return "", err
 	}
 	auth := authorizedNonceCount(v)
-	if nonce <= auth {
+	// Code at the address is a delegation (EIP-7702) only its key can sign, and the
+	// bridge never does, so it is reported like an unauthorized transaction. The
+	// code stays, so it counts until the owner's first clear.
+	_, cleared := theftAckedNonce(p.Gen)
+	code = code && !cleared
+	if nonce <= auth && !code {
 		return "", ce.NewContractError(ce.ErrIntent, "no unauthorized spend: proven nonce "+
 			strconv.FormatUint(nonce, 10)+" <= authorized "+strconv.FormatUint(auth, 10))
 	}
@@ -113,6 +118,9 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 	sdk.Log("security|evm-theft-halt|gen=" + strconv.FormatUint(uint64(p.Gen), 10) + "|addr=" + crypto.AddressToHex(addr) +
 		"|nonce=" + strconv.FormatUint(nonce, 10) + "|authorized=" + strconv.FormatUint(auth, 10) +
 		"|block=" + strconv.FormatUint(p.Proof.BlockHeight, 10))
+	if nonce <= auth {
+		return "theft halt set: generation " + strconv.FormatUint(uint64(p.Gen), 10) + " has code the bridge never authorized", nil
+	}
 	return "theft halt set: generation " + strconv.FormatUint(uint64(p.Gen), 10) + " sent " +
 		strconv.FormatUint(nonce-auth, 10) + " transaction(s) the bridge never authorized", nil
 }

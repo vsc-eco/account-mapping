@@ -310,8 +310,14 @@ func drainWith(chainId uint64, vault [20]byte, max int) int {
 	advanceQueueHead()
 	head, tail := QueueBounds()
 	issued, scanned := 0, uint64(0)
-	// Bounded in slots read too (MaxQueueWalk), not only in live entries.
-	for seq := head; seq < tail && seq-head < constants.MaxQueueWalk && scanned < constants.MaxDrainScan && issued < max; seq++ {
+	// Bounded in slots read too (MaxQueueWalk), not only in live entries. In a
+	// longer queue every second turn starts further back, part by part, so that
+	// what stands behind a waiting head and removed entries is reached too.
+	start, turn := head, sdk.GetEnv().BlockHeight/constants.DrainTurnBlocks
+	if parts := (tail - head + constants.MaxQueueWalk - 1) / constants.MaxQueueWalk; parts > 1 && turn%2 == 1 {
+		start += (1 + turn/2%(parts-1)) * constants.MaxQueueWalk
+	}
+	for seq := start; seq < tail && seq-start < constants.MaxQueueWalk && scanned < constants.MaxDrainScan && issued < max; seq++ {
 		if InFlightWithdrawals() >= constants.MaxInFlightWithdrawals {
 			break
 		}

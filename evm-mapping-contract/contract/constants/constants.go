@@ -338,6 +338,10 @@ const MaxDrainScan uint64 = 32
 // (advanceQueueHead, the drain scan).
 const MaxQueueWalk uint64 = 64
 
+// DrainTurnBlocks: in a queue longer than MaxQueueWalk slots, how long (Hive
+// blocks, 3 min) drains read one part of it before the next turn.
+const DrainTurnBlocks uint64 = 60
+
 // DefaultETHFeeCapFloorGwei is the smallest default fee authorization an ETH
 // unmap reserves when the caller sets no max_fee: its gas limit at 20 gwei
 // (420,000 gwei at 21,000 gas). The unused part is refunded when the

@@ -120,7 +120,7 @@ func (w *migWorld) mine(gen uint32, nonce uint64, signed []byte, status uint64, 
 // accountProof plants a header whose state trie holds one account and returns
 // its proof.
 func (w *migWorld) accountProof(addr [20]byte, nonce uint64, balance *big.Int) *AccountProof {
-	acct := rlp.EncodeList(rlp.EncodeUint64(nonce), rlp.EncodeBigInt(balance), rlp.EncodeBytes(make([]byte, 32)), rlp.EncodeBytes(make([]byte, 32)))
+	acct := rlp.EncodeList(rlp.EncodeUint64(nonce), rlp.EncodeBigInt(balance), rlp.EncodeBytes(make([]byte, 32)), rlp.EncodeBytes(crypto.Keccak256(nil)))
 	leaf := rlp.EncodeList(rlp.EncodeBytes(append([]byte{0x20}, crypto.Keccak256(addr[:])...)), rlp.EncodeBytes(acct))
 	var root [32]byte
 	copy(root[:], crypto.Keccak256(leaf))

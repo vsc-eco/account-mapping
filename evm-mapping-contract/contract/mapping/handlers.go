@@ -1636,7 +1636,7 @@ func getTokenInfo(chainId uint64, addr [20]byte) *TokenInfo {
 // token. And a registered token's symbol cannot change: its balances and
 // supply sit under the old symbol, which unmapERC20 and unmapFrom (RV-1) would
 // no longer accept for that token. Re-registering a token under its own
-// symbol (to change decimals or min_withdrawal) is allowed.
+// symbol (to change min_withdrawal, or decimals while nobody holds it) is allowed.
 func RegisterToken(chainId uint64, addr [20]byte, symbol string, decimals uint8, minWithdrawal int64) error {
 	return RegisterTokenFull(chainId, addr, symbol, decimals, minWithdrawal, 0, 0)
 }
@@ -1649,6 +1649,11 @@ func RegisterTokenFull(chainId uint64, addr [20]byte, symbol string, decimals ui
 	cur := getTokenInfo(chainId, addr)
 	if cur != nil && cur.Symbol != symbol {
 		return errors.New("token is registered as " + cur.Symbol + ": its symbol cannot change")
+	}
+	// The default cap per block is in whole tokens: other decimals (or a call that
+	// leaves them out) lift it by powers of ten, or refuse every withdrawal.
+	if cur != nil && cur.Decimals != decimals && GetSupply(symbol).Active.Sign() > 0 {
+		return errors.New("token has " + strconv.Itoa(int(cur.Decimals)) + " decimals: they cannot change while anybody holds it")
 	}
 	if owner := sdk.StateGetObject(constants.TokenSymbolPrefix + symbol); owner != nil && *owner != ref {
 		return errors.New("symbol " + symbol + " belongs to token " + *owner)
