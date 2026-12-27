@@ -120,7 +120,7 @@ func (w *migWorld) mine(gen uint32, nonce uint64, signed []byte, status uint64, 
 // accountProof plants a header whose state trie holds one account and returns
 // its proof.
 func (w *migWorld) accountProof(addr [20]byte, nonce uint64, balance *big.Int) *AccountProof {
-	acct := rlp.EncodeList(rlp.EncodeUint64(nonce), rlp.EncodeBigInt(balance), rlp.EncodeBytes(make([]byte, 32)), rlp.EncodeBytes(make([]byte, 32)))
+	acct := rlp.EncodeList(rlp.EncodeUint64(nonce), rlp.EncodeBigInt(balance), rlp.EncodeBytes(make([]byte, 32)), rlp.EncodeBytes(crypto.Keccak256(nil)))
 	leaf := rlp.EncodeList(rlp.EncodeBytes(append([]byte{0x20}, crypto.Keccak256(addr[:])...)), rlp.EncodeBytes(acct))
 	var root [32]byte
 	copy(root[:], crypto.Keccak256(leaf))
@@ -392,7 +392,7 @@ func TestA01_DustAndTokenWriteOff(t *testing.T) {
 		t.Fatalf("dust migrate: %q", out)
 	}
 	reserve := getGasReserve()
-	if out, err := HandleWriteOffDust(); err != nil || !strings.Contains(out, "wrote off 1000") {
+	if out, err := HandleWriteOffDust(nil); err != nil || !strings.Contains(out, "wrote off 1000") {
 		t.Fatalf("writeOffDust: %q %v", out, err)
 	}
 	if VaultBook(0, "eth").Sign() != 0 || getGasReserve().Cmp(new(big.Int).Sub(reserve, dust)) != 0 {
@@ -523,7 +523,7 @@ func TestA01_MigrationRefusals(t *testing.T) {
 	// No ETH dust write-off while a token is still booked.
 	w = newMigWorld(t)
 	setVaultBook(0, "eth", wei("1000"))
-	if out, _ := HandleWriteOffDust(); out != "no dust to write off" {
+	if out, _ := HandleWriteOffDust(nil); out != "no dust to write off" {
 		t.Fatalf("write-off with a token still booked: %q", out)
 	}
 }
@@ -539,7 +539,7 @@ func TestA01_SweepableETHIsNotDust(t *testing.T) {
 	newMigWorld(t)
 	setVaultBook(0, "usdc", new(big.Int))
 	setVaultBook(0, "eth", wei("1000000000000000000"))
-	if out, _ := HandleWriteOffDust(); out != "no dust to write off" {
+	if out, _ := HandleWriteOffDust(nil); out != "no dust to write off" {
 		t.Fatalf("1 ETH written off as dust: %q", out)
 	}
 }

@@ -31,6 +31,11 @@ import (
 // vault is the vault the unmap handler was given (main passes vault(), the TSS
 // key's verified address; zero when there is none, and then nothing issues).
 func submitWithdrawal(q QueuedWithdrawal, vault [20]byte, chainId uint64) (string, error) {
+	// Every withdrawal comes through here: a person's, a router's payout
+	// (unmapFrom), the bot's sendHome and a released return.
+	if err := errVaultHalted(); err != nil {
+		return "", err
+	}
 	// P2 (BTC-C3): every unmap path (ETH, ERC-20, unmapFrom) has debited the
 	// owner just before this call; charge that debit against the asset's
 	// per-Hive-block cap, as the BTC contract charges each unmap at its debit.
@@ -49,11 +54,11 @@ func submitWithdrawal(q QueuedWithdrawal, vault [20]byte, chainId uint64) (strin
 	if err := checkAndUpdateWithdrawRateLimit(sdk.GetEnv().BlockHeight, q.Asset, decimals, debit); err != nil {
 		return "", err
 	}
-	next := GetPendingNonce()
 	// Nothing waiting: issue now, without writing a queue entry that the same
 	// call would delete (a state write costs RC even when it is undone).
 	if QueueLen() == 0 {
 		if header := issuableNow(vault); header != nil {
+			next := GetPendingNonce()
 			switch out, why := issueQueued(&q, vault, chainId, header, false); out {
 			case queueIssued:
 				return "issued:" + strconv.FormatUint(next, 10), nil
@@ -141,15 +146,28 @@ func DrainWithdrawalQueue(chainId uint64, max int) int {
 }
 
 // issuableNow is the pricing header to issue a withdrawal with now, or nil
-// when none can be issued (no vault, paused, MaxInFlightWithdrawals in flight,
+// when none can be issued (no vault, paused, halted, MaxInFlightWithdrawals in flight,
 // a superseded generation's in-flight withdrawals still holding the nonces, no
 // active TSS key, no fresh pricing header).
 func issuableNow(vault [20]byte) *blocklist.EthBlockHeader {
-	if vault == ([20]byte{}) || isPaused() || InFlightWithdrawals() >= constants.MaxInFlightWithdrawals {
+	if vault == ([20]byte{}) || isPaused() || errVaultHalted() != nil || InFlightWithdrawals() >= constants.MaxInFlightWithdrawals {
 		return nil
 	}
 	if withdrawalNoncesHeld() {
 		return nil
+	}
+	// Numbers a report shows as used on Ethereum are skipped (THORChain takes the
+	// next number from the chain): a withdrawal at one could never be mined and
+	// would hold up all later ones. What is in flight has lower numbers and closes
+	// first.
+	if v, ok := ActiveVault(); ok {
+		if n := theftProvenNonce(v.Generation); n > GetPendingNonce() {
+			if InFlightWithdrawals() > 0 {
+				return nil
+			}
+			SetPendingNonce(n)
+			SetConfirmedNonce(n)
+		}
 	}
 	if requireTssKey() != nil {
 		return nil
@@ -292,8 +310,14 @@ func drainWith(chainId uint64, vault [20]byte, max int) int {
 	advanceQueueHead()
 	head, tail := QueueBounds()
 	issued, scanned := 0, uint64(0)
-	// Bounded in slots read too (MaxQueueWalk), not only in live entries.
-	for seq := head; seq < tail && seq-head < constants.MaxQueueWalk && scanned < constants.MaxDrainScan && issued < max; seq++ {
+	// Bounded in slots read too (MaxQueueWalk), not only in live entries. In a
+	// longer queue every second turn starts further back, part by part, so that
+	// what stands behind a waiting head and removed entries is reached too.
+	start, turn := head, sdk.GetEnv().BlockHeight/constants.DrainTurnBlocks
+	if parts := (tail - head + constants.MaxQueueWalk - 1) / constants.MaxQueueWalk; parts > 1 && turn%2 == 1 {
+		start += (1 + turn/2%(parts-1)) * constants.MaxQueueWalk
+	}
+	for seq := start; seq < tail && seq-start < constants.MaxQueueWalk && scanned < constants.MaxDrainScan && issued < max; seq++ {
 		if InFlightWithdrawals() >= constants.MaxInFlightWithdrawals {
 			break
 		}

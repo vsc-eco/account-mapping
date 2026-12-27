@@ -195,9 +195,8 @@ func tokenCustodyPreconditions(asset string, h uint64) (TokenCustodyConfig, erro
 	if !ok {
 		return TokenCustodyConfig{}, ce.NewContractError(ce.ErrIntent, asset+" has no custody setting (setTokenCustody)")
 	}
-	if d := CreditedDepositBlock(); h < d {
-		return TokenCustodyConfig{}, ce.NewContractError(ce.ErrIntent, "proof at block "+strconv.FormatUint(h, 10)+
-			" is older than the newest credited deposit's block "+strconv.FormatUint(d, 10))
+	if err := custodyProofBlock(h); err != nil {
+		return TokenCustodyConfig{}, err
 	}
 	return cfg, nil
 }
@@ -376,12 +375,12 @@ func HandleProveTokenCustody(p *ProveTokenCustodyParams) (string, error) {
 		held.Add(held, b)
 	}
 	sdk.StateDeleteObject(constants.TokenCustodyProofPrefix + p.Asset)
-	return custodyVerdict(p.Asset, cp.height, held, GetSupply(p.Asset).Active, cfg.Gap), nil
+	return custodyVerdict(p.Asset, cp.height, held, GetSupply(p.Asset).Active, cfg.Gap)
 }
 
 // custodyVerdict compares what an asset's vault addresses hold with its
 // booked custody and sets or clears the asset's short flag (and "si").
-func custodyVerdict(asset string, h uint64, held, book, gap *big.Int) string {
+func custodyVerdict(asset string, h uint64, held, book, gap *big.Int) (string, error) {
 	adoptLegacyHalt()
 	// ETH keeps C2's exact text and log; a token's carry its symbol.
 	hs, tag, logTag := strconv.FormatUint(h, 10), "", ""
@@ -392,20 +391,19 @@ func custodyVerdict(asset string, h uint64, held, book, gap *big.Int) string {
 	if short.Cmp(gap) > 0 {
 		setAssetShort(asset, hs)
 		sdk.Log("security|evm-custody-short" + logTag + "|h=" + hs + "|held=" + held.String() + "|book=" + book.String())
-		return "custody short at block " + hs + tag + ": held " + held.String() + " < booked " + book.String()
+		return "custody short at block " + hs + tag + ": held " + held.String() + " < booked " + book.String(), nil
 	}
-	// CUSTODY-STALE-HEADER-1: a proof from before the block the asset was found
-	// short at shows the vault before the loss, so it cannot lift the halt (a
-	// proof is only bounded below by the newest credited deposit's block). Only a
-	// proof at that block or a newer one, or the owner's setCustodyCheck, can.
-	if s := assetShortHeight(asset); s > h {
-		return "custody held at block " + hs + tag + ", older than the shortfall found at block " +
-			strconv.FormatUint(s, 10) + ": prove at that block or a newer one to lift it"
+	// The halt does not lift itself. This proof cannot show that the loss is made
+	// good: held may include a deposit nobody has booked yet, book is already
+	// lower by every withdrawal asked for but not paid, and the block may lie
+	// between two losses. THORChain and our BTC bridge lift theirs by a vote of
+	// two thirds of the nodes; a proof is a single call. So the
+	// owner lifts it (setCustodyCheck), like a theft halt.
+	if AssetShort(asset) {
+		return "", ce.NewContractError(ce.ErrIntent, "custody held at block "+hs+tag+": "+held.String()+" for booked "+book.String()+
+			"; the halt stays until the owner lifts it (setCustodyCheck)")
 	}
-	if clearAssetShort(asset) {
-		sdk.Log("custody|solvent" + logTag + "|h=" + hs + "|held=" + held.String() + "|book=" + book.String())
-	}
-	return "custody held at block " + hs + tag + ": " + held.String() + " for booked " + book.String()
+	return "custody held at block " + hs + tag + ": " + held.String() + " for booked " + book.String(), nil
 }
 
 // adoptLegacyHalt: a bridge updated from the ETH-only custody proof may hold
@@ -430,17 +428,6 @@ func AssetShort(asset string) bool {
 	return v != nil && *v != ""
 }
 
-// assetShortHeight is the L1 block asset was first found short at (its flag's
-// value), 0 if it is not short.
-func assetShortHeight(asset string) uint64 {
-	v := sdk.StateGetObject(constants.AssetShortPrefix + asset)
-	if v == nil || *v == "" {
-		return 0
-	}
-	n, _ := strconv.ParseUint(*v, 10, 64)
-	return n
-}
-
 func setAssetShort(asset, h string) {
 	if !AssetShort(asset) {
 		sdk.StateSetObject(constants.AssetShortPrefix+asset, h)
@@ -448,21 +435,4 @@ func setAssetShort(asset, h string) {
 	if !SolvencyHalted() {
 		sdk.StateSetObject(constants.SolvencyHaltKey, h)
 	}
-}
-
-// clearAssetShort clears asset's flag and lifts "si" once no asset is short.
-// It reports whether anything was lifted.
-func clearAssetShort(asset string) bool {
-	was := AssetShort(asset)
-	sdk.StateDeleteObject(constants.AssetShortPrefix + asset)
-	for _, a := range vaultAssets() {
-		if AssetShort(a) {
-			return was
-		}
-	}
-	if SolvencyHalted() {
-		sdk.StateDeleteObject(constants.SolvencyHaltKey)
-		return true
-	}
-	return was
 }

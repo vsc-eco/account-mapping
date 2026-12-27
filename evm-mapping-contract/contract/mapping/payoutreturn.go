@@ -256,8 +256,8 @@ func HandleReleasePayoutReturn(id uint64, minOut string, to string, vaultAddress
 
 // heldReturnFloor is the least a held return's swap back may give now: its
 // floor (the swap's own rate less 5%) for the first day, then 5% less each
-// further day (gone after PayoutFloorDays more), so it is never skimmed far
-// below what the price really is, and never waits forever.
+// further day, down to half of it: the bot is never free to take any price.
+// Below that only the sender decides (releasePayoutReturn).
 func heldReturnFloor(h *heldReturn) *big.Int {
 	if h.Floor == nil || h.Floor.Sign() <= 0 {
 		return new(big.Int)
@@ -267,8 +267,8 @@ func heldReturnFloor(h *heldReturn) *big.Int {
 		return h.Floor
 	}
 	days := (now - h.HeldAt) / constants.PayoutFloorFor
-	if days > constants.PayoutFloorDays {
-		return new(big.Int)
+	if days > constants.PayoutFloorDays/2 {
+		days = constants.PayoutFloorDays / 2
 	}
 	f := new(big.Int).Mul(h.Floor, big.NewInt(int64(constants.PayoutFloorDays-days)))
 	return f.Div(f, big.NewInt(constants.PayoutFloorDays))

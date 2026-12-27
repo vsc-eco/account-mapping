@@ -39,6 +39,17 @@ func L1Height() uint32 {
 	return uint32(h)
 }
 
+// l1BlocksSinceTip is how many Ethereum blocks (12 s) may have followed the newest stored
+// one by now: a deposit mined before a key change must not look like one after it.
+func l1BlocksSinceTip() uint32 {
+	h := blocklist.GetHeader(blocklist.GetLastHeight())
+	now, ok := blockTime(sdk.GetEnv().Timestamp)
+	if h == nil || !ok || now < h.Timestamp {
+		return 0
+	}
+	return uint32((now - h.Timestamp) / 12)
+}
+
 // RegisteredSymbols lists the registered token symbols (TokenSymbolsKey).
 func RegisteredSymbols() []string {
 	s := sdk.StateGetObject(constants.TokenSymbolsKey)
@@ -136,15 +147,31 @@ func genFunded(gen uint32) bool {
 	return hasOpenSweep(gen) || holdsInFlightWithdrawals(gen)
 }
 
+// holdsLateOnly: what superseded v holds came in late, it was empty once
+// (InactiveHeight). After 7 days one whose first sweeps are built counts as such,
+// also when deposits keep coming in.
+func holdsLateOnly(v *Vault) bool {
+	return v.InactiveHeight != 0 || v.Status == VaultStatusDraining && L1Height() >= v.RetiredHeight+7*7_200
+}
+
 // AnyFundedSupersededGen is NN#3: no new generation while a superseded one still
-// holds funds, or funded old keys pile up (each a reconstruction target).
+// holds funds, or funded old keys pile up (each a reconstruction target). One with
+// late deposits only does not count, as THORChain's churn waits for
+// retiring vaults and not for inactive ones: an old address can still receive
+// deposits (LATE-DEPOSIT-KEY-1). Nor does
+// one whose open sweep pays a vault no longer in use (strand_sweep): nothing leaves
+// it any more. Nothing counts while a report names the vault in use: no old vault
+// can be swept into it.
 func AnyFundedSupersededGen() (bool, error) {
 	vaults, _, _, err := LoadVaultState()
-	if err != nil {
+	if err != nil || ActiveVaultReported() {
 		return false, err
 	}
+	active := firstVaultWithStatus(vaults, VaultStatusActive)
 	for i := range vaults {
-		if isSupersededStatus(vaults[i].Status) && genFunded(vaults[i].Generation) {
+		gen := vaults[i].Generation
+		if isSupersededStatus(vaults[i].Status) && !holdsLateOnly(&vaults[i]) && genFunded(gen) &&
+			!(hasOpenSweep(gen) && active >= 0 && !openSweepPays(&vaults[active], gen)) {
 			return true, nil
 		}
 	}
@@ -187,7 +214,7 @@ func MintNextGeneration(height uint32) (uint32, string, error) {
 // ActivatePendingGeneration makes the pending generation active and retires the
 // active one, which keeps its key and funds until swept. Returns (activated,
 // retired, hadPredecessor).
-func ActivatePendingGeneration(height uint32) (uint32, uint32, bool, error) {
+func ActivatePendingGeneration(height uint32, strandSweep ...bool) (uint32, uint32, bool, error) {
 	FoldLegacyKeyIfNeeded(true)
 	vaults, nextGen, activeGen, err := LoadVaultState()
 	if err != nil {
@@ -245,6 +272,20 @@ func ActivatePendingGeneration(height uint32) (uint32, uint32, bool, error) {
 			return 0, 0, false, ce.NewContractError(ce.ErrTransaction,
 				"pending vault predecessor does not match the active generation (broken lineage)")
 		}
+		// DR1-STALL (devnet 11-11): a sweep pays the generation that was active when
+		// it was built, and nodes and bot let only a sweep to the active one through.
+		// Activating while one is open leaves it unsigned for good. NN#3 looks at
+		// createKey only; a late deposit can open one after that. Not when a theft
+		// report names the active vault (no node signs a sweep into it), nor
+		// when the owner says so: a sweep whose old key lost its holders never settles.
+		if (len(strandSweep) == 0 || !strandSweep[0]) && !ActiveVaultReported() && openSweepPays(&vaults[oldIdx]) {
+			return 0, 0, false, ce.NewContractError(ce.ErrTransaction,
+				"cannot activate generation "+strconv.FormatUint(uint64(v.Generation), 10)+
+					": an older generation's migration sweep to generation "+strconv.FormatUint(uint64(activeGen), 10)+
+					" (the active one) has not settled yet (open sweeps: "+strings.Join(openSweeps(), ", ")+
+					"); activating now would strand it. Wait for its confirmSweep, then activate again"+
+					" (only if it can never settle: {\"strand_sweep\":true})")
+		}
 	}
 
 	if hadPredecessor {
@@ -253,7 +294,7 @@ func ActivatePendingGeneration(height uint32) (uint32, uint32, bool, error) {
 			return 0, 0, false, err
 		}
 		vaults[oldIdx].Status = VaultStatusRetiring
-		vaults[oldIdx].RetiredHeight = height
+		vaults[oldIdx].RetiredHeight = height + l1BlocksSinceTip()
 	}
 	v.Primary = pub
 	v.Status = VaultStatusActive

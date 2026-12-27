@@ -127,7 +127,8 @@ func TestSendHome_WithdrawalRefundsMarkedOnlyWhenNothingChanges(t *testing.T) {
 	sdk.ResetStubState()
 }
 
-func TestSendHome_AnyoneReturnsItToTheAddressItself(t *testing.T) {
+// The bot sends it, or the address itself, nobody else.
+func TestSendHome_TheBotReturnsItToTheAddressItself(t *testing.T) {
 	holder := crypto.AddressToDID(shSender())
 	addr := crypto.AddressToHex(shSender())
 	rpBridge(t, new(big.Int).Mul(big.NewInt(1), big.NewInt(1e18)), holder, "hive:keeper")
@@ -146,6 +147,10 @@ func TestSendHome_AnyoneReturnsItToTheAddressItself(t *testing.T) {
 	oneEth := big.NewInt(1e18)
 	markRefundable(holder, "eth", oneEth)
 	keeperBefore := GetBalance("hive:keeper", "eth")
+	if _, err := HandleSendHome("address="+addr+"&asset=eth", [20]byte{1}, 1); err == nil || !strings.Contains(err.Error(), "bridge's bot") {
+		t.Fatalf("a stranger sent somebody else's refund: %v", err)
+	}
+	SetRelayer("hive:keeper") // the bridge's bot
 	status, err := HandleSendHome("address="+addr+"&asset=eth", [20]byte{1}, 1)
 	if err != nil {
 		t.Fatalf("sendHome: %v", err)
@@ -190,6 +195,7 @@ func TestSendHome_ATokenGoesHomeUnderItsRegisteredSymbol(t *testing.T) {
 
 	// What a plain USDC transfer to the vault records (handleMap, ERC-20 branch).
 	markRefundable(holder, "USDC", big.NewInt(500_000))
+	SetRelayer("hive:keeper") // the bridge's bot
 	before := GetBalance(holder, "USDC")
 	keeperBefore := GetBalance("hive:keeper", "USDC")
 
@@ -227,6 +233,7 @@ func TestSendHome_EthInAnyCase(t *testing.T) {
 	as(t, "hive:keeper", time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC))
 	SaveVaultState(VaultRegistry{{Generation: 0, Primary: pubOf(t, testPub1), Status: VaultStatusActive}}, 1, 0)
 	markRefundable(holder, "eth", big.NewInt(1e17))
+	SetRelayer("hive:keeper") // the bridge's bot
 	if _, err := HandleSendHome("address="+addr+"&asset=ETH", [20]byte{1}, 1); err != nil {
 		t.Fatalf("sendHome ETH: %v", err)
 	}
@@ -281,6 +288,29 @@ func TestRouteDeposit_FailedSwapLogsTheReason(t *testing.T) {
 		if strings.HasPrefix(l, "swapfail|") {
 			t.Fatalf("a swap that ran logged %q", l)
 		}
+	}
+	sdk.ResetStubState()
+}
+
+// A swap runs inside map. With a posting key, or a contract in between, the
+// router's call fails and the swap would become a refund: refused before
+// anything is read, so the deposit can still be mapped.
+func TestMap_DirectWithTheActiveKeyOnly(t *testing.T) {
+	sdk.ResetStubState()
+	try := func(caller, sender, auths string) error {
+		sdk.StubSetEnvJSON(`{"contract.id":"contract:test","msg.caller":"` + caller + `","msg.sender":"` + sender + `","msg.required_auths":[` + auths + `]}`)
+		return HandleMap(&MapParams{TxData: VerificationRequest{DepositType: "none"}}, [20]byte{1}, 1)
+	}
+	for name, err := range map[string]error{
+		"posting key":           try("hive:a", "hive:a", ""),
+		"a contract in between": try("contract:c", "hive:a", `"hive:a"`),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "active key") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := try("hive:a", "hive:a", `"hive:a"`); err == nil || strings.Contains(err.Error(), "active key") {
+		t.Errorf("a direct call with the active key: %v", err)
 	}
 	sdk.ResetStubState()
 }
