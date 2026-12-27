@@ -52,7 +52,7 @@ func bytesOf(t *testing.T, h string) []byte {
 // once, never twice.
 func TestMAPCEI1_ARouterReenteringMapCannotCreditTheDepositTwice(t *testing.T) {
 	w := newRP7World(t)
-	raw := mapceiTx(t, big.NewInt(1e18), []byte("swap_to=hive:bob&asset_out=hbd&min_amount_out=1"))
+	raw := mapceiTx(t, big.NewInt(1e18), []byte("swap_to=hive:bob&asset_out=hbd&min_amount_out=1&destination_chain=MAGI"))
 	txRoot, txNodes := buildSingleLeafMPT(raw)
 	receipt := append([]byte{0x02}, rlp.EncodeList(rlp.EncodeUint64(1), rlp.EncodeUint64(30_000),
 		rlp.EncodeBytes(make([]byte, 256)), rlp.EncodeList())...)
@@ -84,11 +84,12 @@ func TestMAPCEI1_ARouterReenteringMapCannotCreditTheDepositTwice(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("router called %d times, want once", calls)
 	}
-	// 1 ETH less the 1% reserve share is user supply once. The stub router
-	// reported success but took nothing: that part goes back to the depositor
-	// (refundable), never staying on the bridge's own account.
-	if s := GetSupply("eth"); s.User.Cmp(big.NewInt(99e16)) != 0 {
-		t.Fatalf("user supply %s after one 1 ETH deposit, want 0.99 ETH", s.User)
+	// The whole 1 ETH is user supply once (DEPOSIT-FREE-1). The stub router
+	// reported success but took nothing: that part is held and owed home to the
+	// depositor (PAYOUT-1: never its Magi balance), never staying on the
+	// bridge's own account.
+	if s := GetSupply("eth"); s.User.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("user supply %s after one 1 ETH deposit, want 1 ETH", s.User)
 	}
 	if self := GetBalance("contract:"+sdk.GetEnv().ContractId, "eth"); self.Sign() != 0 {
 		t.Fatalf("the bridge keeps %s of the swap, want 0", self)
@@ -99,10 +100,13 @@ func TestMAPCEI1_ARouterReenteringMapCannotCreditTheDepositTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 	depositor := crypto.AddressToDID(sender)
-	if got := GetBalance(depositor, "eth"); got.Cmp(big.NewInt(99e16)) != 0 {
-		t.Fatalf("depositor %s holds %s, want the deposit's 0.99 ETH once", depositor, got)
+	if got := GetBalance(depositor, "eth"); got.Sign() != 0 {
+		t.Fatalf("depositor %s holds %s on Magi, want 0 (held, owed home)", depositor, got)
 	}
-	if got := getRefundable(depositor, "eth"); got.Cmp(big.NewInt(99e16)) != 0 {
-		t.Fatalf("refundable %s, want 0.99 ETH", got)
+	if got := GetBalance(constants.OwedHomeHoldAccount, "eth"); got.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("held %s, want the deposit's 1 ETH once", got)
+	}
+	if got := getOwedHome(depositor, "eth"); got.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("owed home %s, want 1 ETH", got)
 	}
 }

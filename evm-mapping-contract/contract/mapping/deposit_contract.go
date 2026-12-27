@@ -27,7 +27,29 @@ var depositEventSig = func() [32]byte {
 // the deterministic deployment proxy, salt 0, init code = creation code ++
 // abi.encode(vault).
 func DepositContractAddress(vault [20]byte) [20]byte {
-	code, _ := hex.DecodeString(constants.DepositCreationCode)
+	return depositContractAddressFor(vault, constants.DepositCreationCode)
+}
+
+// DepositContractAddressV2 is MagiDepositV2's address for vault, the same way
+// (AFFILIATE-HBD-1).
+func DepositContractAddressV2(vault [20]byte) [20]byte {
+	return depositContractAddressFor(vault, constants.DepositCreationCodeV2)
+}
+
+// depositContractMaxRecipient is the recipient bound of the MagiDeposit version
+// at dc for vault, or 0 when dc is neither version's address.
+func depositContractMaxRecipient(dc, vault [20]byte) int64 {
+	switch dc {
+	case DepositContractAddress(vault):
+		return constants.MaxDepositRecipientLen
+	case DepositContractAddressV2(vault):
+		return constants.MaxDepositRecipientLenV2
+	}
+	return 0
+}
+
+func depositContractAddressFor(vault [20]byte, creationCode string) [20]byte {
+	code, _ := hex.DecodeString(creationCode)
 	var arg [32]byte
 	copy(arg[12:], vault[:])
 	initHash := crypto.Keccak256(append(code, arg[:]...))
@@ -63,8 +85,9 @@ func topicAddress(t [32]byte) ([20]byte, bool) {
 
 // parseDepositLog decodes l if it is a Deposit log emitted by dc, in the exact
 // ABI encoding MagiDeposit's compiler produces: data = amount, offset 0x40,
-// length, the recipient bytes zero-padded to 32.
-func parseDepositLog(l ParsedLog, dc [20]byte) (*contractDeposit, bool) {
+// length, the recipient bytes zero-padded to 32. maxRecipient is the bound of
+// the version at dc (both versions log alike).
+func parseDepositLog(l ParsedLog, dc [20]byte, maxRecipient int64) (*contractDeposit, bool) {
 	if l.Address != dc || len(l.Topics) != 3 || l.Topics[0] != depositEventSig {
 		return nil, false
 	}
@@ -75,7 +98,7 @@ func parseDepositLog(l ParsedLog, dc [20]byte) (*contractDeposit, bool) {
 	}
 	off := new(big.Int).SetBytes(l.Data[32:64])
 	n := new(big.Int).SetBytes(l.Data[64:96])
-	if off.Cmp(big.NewInt(64)) != 0 || n.Sign() <= 0 || n.Cmp(big.NewInt(constants.MaxDepositRecipientLen)) > 0 {
+	if off.Cmp(big.NewInt(64)) != 0 || n.Sign() <= 0 || n.Cmp(big.NewInt(maxRecipient)) > 0 {
 		return nil, false
 	}
 	ln := int(n.Int64())
@@ -119,10 +142,13 @@ func pairedTransfer(logs []ParsedLog, i int, d *contractDeposit, vault [20]byte)
 // credited through its Deposit log only; the plain ERC-20 path refuses it, or
 // the sender would be credited too.
 func transferPaysAContractDeposit(logs []ParsedLog, j int, vault [20]byte) bool {
-	dc := DepositContractAddress(vault)
+	dcs := [2][20]byte{DepositContractAddress(vault), DepositContractAddressV2(vault)}
+	bounds := [2]int64{constants.MaxDepositRecipientLen, constants.MaxDepositRecipientLenV2}
 	for i := j + 1; i < len(logs) && i <= j+constants.MaxDepositPairDistance; i++ {
-		if d, ok := parseDepositLog(logs[i], dc); ok && d.token != ([20]byte{}) && pairedTransfer(logs, i, d, vault) == j {
-			return true
+		for v := range dcs {
+			if d, ok := parseDepositLog(logs[i], dcs[v], bounds[v]); ok && d.token != ([20]byte{}) && pairedTransfer(logs, i, d, vault) == j {
+				return true
+			}
 		}
 	}
 	return false
@@ -130,8 +156,8 @@ func transferPaysAContractDeposit(logs []ParsedLog, j int, vault [20]byte) bool 
 
 // handleContractDeposit credits a MagiDeposit deposit: the receipt (base64
 // proof against the stored header's receipts root, leaf = the receipt) must
-// hold, at LogIndex, a Deposit log from the vault's MagiDeposit. ETH pays the
-// same reserve share as a plain ETH deposit; a token must be registered and its
+// hold, at LogIndex, a Deposit log from the vault's MagiDeposit. It is credited
+// in full like a plain deposit (DEPOSIT-FREE-1); a token must be registered and its
 // paying Transfer is marked observed too. An invalid recipient is credited to
 // the sender's account (as deposit_to, A5).
 //
@@ -174,7 +200,8 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	if !known {
 		return ce.NewContractError(ce.ErrInput, "not a Deposit log of this vault's MagiDeposit")
 	}
-	d, ok := parseDepositLog(logs[req.LogIndex], DepositContractAddress(vault))
+	dc := logs[req.LogIndex].Address
+	d, ok := parseDepositLog(logs[req.LogIndex], dc, depositContractMaxRecipient(dc, vault))
 	if !ok {
 		return ce.NewContractError(ce.ErrInput, "not a Deposit log of this vault's MagiDeposit")
 	}
@@ -184,28 +211,26 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	if targets.ownAddress(d.sender) {
 		return errOwnTransfer
 	}
-	dest := crypto.AddressToDID(d.sender)
-	explicit := false
-	if validIdentity(d.recipient) {
-		dest = d.recipient
-		explicit = true
+	// EXPLICIT-1 (owner 12-02, THORChain router model): a recipient that is a
+	// Magi account is an explicit credit, as before. Any other recipient is read
+	// as the depositor's instructions, with the same keys as ETH calldata (short
+	// forms included, so a swap fits the contract's 128 bytes), like the memo of
+	// THORChain's depositWithExpiry. A swap then runs in THIS call (routeDeposit
+	// hands the funds to the router): never credited to anyone's balance first,
+	// never deposit-then-swap. With nothing usable the deposit is owed home and
+	// the bot's keeper sends it back on Ethereum; it is never credited to the
+	// sender's own Magi account.
+	explicit := validIdentity(d.recipient)
+	var instructions []string
+	if !explicit {
+		instructions = parseCalldataInstructions([]byte(d.recipient))
 	}
+	asset := constants.NativeAsset
+	paired := -1
 	if d.token == ([20]byte{}) {
 		if err := checkMinDeposit(constants.NativeAsset, d.amount, constants.MinETHDeposit); err != nil {
 			return err
 		}
-		gasTax := new(big.Int).Div(new(big.Int).Mul(d.amount, big.NewInt(constants.GasReserveDepositTaxBps)), big.NewInt(10000))
-		net := new(big.Int).Sub(d.amount, gasTax)
-		if gasTax.Sign() > 0 {
-			addGasReserve(gasTax)
-		}
-		credited := takeDepositProofFee(constants.NativeAsset, net)
-		IncBalance(dest, constants.NativeAsset, credited)
-		if !explicit {
-			markRefundable(dest, constants.NativeAsset, credited)
-		}
-		TrackDeposit(constants.NativeAsset, net, gasTax)
-		targets.book(constants.NativeAsset, d.amount)
 	} else {
 		info := getTokenInfo(chainId, d.token)
 		if info == nil {
@@ -214,22 +239,40 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 		if err := checkMinDeposit(info.Symbol, d.amount, info.MinDeposit()); err != nil {
 			return err
 		}
-		j := pairedTransfer(logs, int(req.LogIndex), d, vault)
-		if j < 0 {
+		paired = pairedTransfer(logs, int(req.LogIndex), d, vault)
+		if paired < 0 {
 			return ce.NewContractError(ce.ErrInput, "the deposit's token transfer to the vault is not in the receipt")
 		}
-		if IsObserved(req.BlockHeight, txHash, uint16(j)) {
+		if IsObserved(req.BlockHeight, txHash, uint16(paired)) {
 			return ErrAlreadyObserved
 		}
-		credited := takeDepositProofFee(info.Symbol, d.amount)
-		IncBalance(dest, info.Symbol, credited)
-		if !explicit {
-			markRefundable(dest, info.Symbol, credited)
-		}
-		TrackDeposit(info.Symbol, d.amount, new(big.Int))
-		targets.book(info.Symbol, d.amount)
-		MarkObserved(req.BlockHeight, txHash, uint16(j))
+		asset = info.Symbol
+	}
+	// MAP-CEI-1: lock both slots before routeDeposit can call the router, so a
+	// contract on the router's path that maps this deposit again finds it
+	// processed. Nothing below returns an error; an abort reverts the slots.
+	if paired >= 0 {
+		MarkObserved(req.BlockHeight, txHash, uint16(paired))
 	}
 	MarkObserved(req.BlockHeight, txHash, uint16(req.LogIndex))
+
+	credited := d.amount // DEPOSIT-FREE-1: credited in full, no tax or proving fee
+	if explicit {
+		IncBalance(d.recipient, asset, credited)
+		logDepositCredit(d.recipient, d.sender, credited, asset, req.BlockHeight, uint64(req.TxIndex))
+	} else {
+		dest, held := routeDeposit(d.sender, instructions, asset, credited, chainId)
+		if dest != "" {
+			if held {
+				// Owed home and already held by routeDeposit; never a credit.
+				logDepositRefund(dest, d.sender, credited, asset, req.BlockHeight, uint64(req.TxIndex), refundReason(instructions))
+			} else {
+				IncBalance(dest, asset, credited)
+				logDepositCredit(dest, d.sender, credited, asset, req.BlockHeight, uint64(req.TxIndex))
+			}
+		}
+	}
+	TrackDeposit(asset, d.amount, new(big.Int))
+	targets.book(asset, d.amount)
 	return nil
 }

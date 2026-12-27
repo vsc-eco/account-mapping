@@ -142,6 +142,35 @@ const MaxTokenSymbolLen = 32
 const ETHTransferGas = uint64(21_000)
 const ERC20TransferGas = uint64(65_000)
 
+// PayoutBaseFeePct is the base fee multiplier, in percent, a payout's gas is
+// charged at (mapping.payoutGasFee): the floor of THORChain's outbound fee
+// multiplier (constants_v1.go MinOutboundFeeMultiplierBasisPoints 15_000).
+// THORChain applies it to the whole observed gas rate; here it covers the base
+// fee rising before inclusion, and the fixed tip is added on top.
+const PayoutBaseFeePct = int64(150)
+
+// The priority fee (tip) a withdrawal is signed and charged with
+// (mapping.gasTip): 20% of the base fee, THORChain's share of its gas rate,
+// never under MinGasTip nor over MaxGasTip. It was a flat 2 gwei, which at a
+// base fee of 0.1 gwei was 95% of what a payout paid for gas. Over 29,440
+// blocks of 11-19..12-24 this tip was above the block's 25th percentile tip in
+// 99.89%, and never waited more than one block; a flat 0.5 gwei: 99.66%.
+//
+// The signed fee cap keeps its 2 gwei (MaxGasTip) whatever the tip: it is what
+// lets a transaction mine after the base fee rises, and only what is burned is
+// paid.
+const GasTipDivisor = uint64(5)
+const MinGasTip = uint64(500_000_000)
+const MaxGasTip = uint64(2_000_000_000)
+
+// The tip and base fee multiple of a re-signed withdrawal (replaceWithdrawal,
+// rollWithdrawal), and the highest tip repeating one can reach by its 10% steps
+// (mapping.resignFees): rolling is permissionless, and a transaction stuck for
+// another reason than its fee must not have its tip raised without end.
+const ResignGasTip = uint64(4_000_000_000)
+const ResignBaseFeeMultiple = uint64(3)
+const MaxResignGasTip = uint64(16_000_000_000)
+
 // GLAM-1: the L1 gas limit of an ETH withdrawal. 21,000 pays a transfer to an
 // account that exists. Under Glamsterdam's state-creation pricing (EIP-8037,
 // live on Sepolia since 2026-10-06, mainnet date not set) a transfer that
@@ -156,8 +185,8 @@ const ETHGasLimitKey = "egl"
 // which the operator buys from the Prover Network. ProofFeePrefix + asset holds
 // that asset's fee in its smallest unit (unset: no fee), set by the owner
 // (setProofFee, operational timelock) since the contract cannot read the PROVE
-// price. A deposit pays it out of its credit, a withdrawal on top of its debit;
-// it goes to ProofFeeRecipient as an ordinary Magi balance.
+// price. A withdrawal pays it on top of its debit (a deposit pays nothing since
+// DEPOSIT-FREE-1); it goes to ProofFeeRecipient as an ordinary Magi balance.
 const ProofFeePrefix = "pf-"
 
 // EVM-FEE-1: a mined withdrawal whose real gas cost waits for
@@ -183,10 +212,20 @@ const GasReserveExtraPrefix = "gx" + DirPathDelimiter
 const GasTokenFeePrefix = "gt" + DirPathDelimiter
 const ProofFeeRecipient = "hive:altera.app"
 
-// TokenGasRatePrefix (tgr-{symbol}) is the owner-set price of 1 ETH in a
-// token's smallest units (A11): an ERC-20 withdrawal pays the L1 gas the ETH
-// reserve fronts for it, in the token, to RevertFeeRecipient. Unset: no charge.
+// TokenGasRatePrefix (tgr-{symbol}) is the price of 1 ETH in a token's smallest
+// units (A11): an ERC-20 withdrawal pays the L1 gas the ETH reserve fronts for
+// it, in the token, to RevertFeeRecipient. Unset: no charge. Set by the owner
+// (setTokenGasRate), or, for a token with a price feed, by updateTokenRate.
 const TokenGasRatePrefix = "tgr" + DirPathDelimiter
+
+// TokenRateFeedPrefix (trf-{symbol}) is a token's price feed (TOKEN-RATE-1,
+// mapping/token_rate.go): the pool its price is proven from, the block of the
+// rate in force, and the storage root proven for the next update.
+const TokenRateFeedPrefix = "trf" + DirPathDelimiter
+
+// TokenRateMaxStepPct is how far one update may move a token's rate, in percent
+// of the rate in force.
+const TokenRateMaxStepPct = int64(20)
 
 // RevertFeeRecipient receives an ERC-20 withdrawal's revert fee (USDC-1): the
 // operator, who pays for the proofs and tops up the ETH gas reserve that paid
@@ -223,12 +262,15 @@ const MinDepositDivisor = 10
 const MinETHDeposit = MinETHWithdrawal / MinDepositDivisor // 0.001 ETH in WEI
 
 // Gas reserve
-const GasReserveDepositTaxBps = int64(100) // 1% of ETH deposits go to gas reserve
 // big.Int/wei migration: the reserve accumulator (GasReserveKey) is denominated
 // in WEI. It is funded only by the proof-backed `to_reserve` deposit
-// instruction and the 1% deposit tax — there is no admin write path.
-// 0.05 ETH = 50_000_000_000_000_000 wei.
-const MinGasReserve = int64(50_000_000_000_000_000) // 0.05 ETH in WEI minimum reserve
+// instruction (DEPOSIT-FREE-1: no deposit tax) — there is no admin write path.
+// MinGasReserve is the part of the reserve an ERC-20 withdrawal may not spend,
+// kept for the rotation sweeps' gas (~0.0003 ETH each at 0.6 gwei base; sweeps
+// also check their own gas, migration.go). FLOOR-1 (owner 11-20, "0.05 kinda
+// acts as 0"): 0.05 ETH sat idle; 0.01 ETH still covers ~30 sweeps.
+// 0.01 ETH = 10_000_000_000_000_000 wei.
+const MinGasReserve = int64(10_000_000_000_000_000) // 0.01 ETH in WEI minimum reserve
 
 // W4 Cluster E CRIT #26 + D-E-3 (LOCKED): withdrawal auto-expiry window. Any
 // L2 caller can submit `expireWithdrawal` once the verified L1 chain
@@ -326,6 +368,9 @@ const (
 	// generation's MagiDeposit was proven to have code (I-28; depositAddress
 	// names a generation's MagiDeposit only once it is set).
 	DepositContractAttestedPrefix = "dca" + DirPathDelimiter
+	// DepositContractV2AttestedPrefix: dca2-{gen}, the same for the generation's
+	// MagiDepositV2 (AFFILIATE-HBD-1; depositAddressV2).
+	DepositContractV2AttestedPrefix = "dca2" + DirPathDelimiter
 
 	// VaultBookPrefix is what a SUPERSEDED generation's address holds, per asset:
 	// vb-{gen}-{asset} → wei / token units. The active generation's share is
@@ -433,6 +478,20 @@ const DefaultMaxWithdrawPerBlockTokens = 100_000 // whole tokens, times 10^decim
 // keysigns; cleared only by deletion (clearTheftHalt).
 const TheftHaltKey = "th"
 
+// THEFT-CLEAR-REARM-1 (18al): the evidence a theft report proved, so the
+// owner's clearTheftHalt can acknowledge it and the same evidence cannot set
+// the flag again. TheftEvidencePrefix+<gen> = the highest proven nonce of an
+// accepted count-based report since the last clear; TheftEvidenceListKey lists
+// those generations (comma-separated). On clear each becomes
+// TheftAckPrefix+<gen> (a report must prove a nonce above it). Substitution
+// reports (row 54) are keyed <kind>-<address>-<nonce>: listed in
+// TheftSubListKey when they halt, TheftSubPrefix+<id> = "a" once acknowledged.
+const TheftEvidencePrefix = "the" + DirPathDelimiter
+const TheftEvidenceListKey = "thel"
+const TheftAckPrefix = "tha" + DirPathDelimiter
+const TheftSubPrefix = "ths" + DirPathDelimiter
+const TheftSubListKey = "thsl"
+
 // C2 custody proof (the THORChain solvency check for the EVM bridge's ETH):
 //   - SolvencyHaltKey: set (to the proof's block height) when the proven ETH of
 //     every fund-holding generation, at one stored header, is more than
@@ -478,3 +537,88 @@ const DefaultCustodyGapWei = "50000000000000000" // 0.05 ETH
 // return to that Ethereum address (a deposit that fell back to its sender's own
 // account, a contract's withdrawal for the account that came back).
 const RefundablePrefix = "rf" + DirPathDelimiter
+
+// OwedHomePrefix + <asset> + "-" + <account> holds the part of the refundable
+// amount that a swap the depositor asked for (a deposit swap that did not run,
+// a contract payout for the account that came back) owes home: the mapping bot
+// sends it back to the address on Ethereum (sendHome with owed=1), as the BTC
+// bot sends a failed swap's refund home. A plain deposit stays refundable but
+// is not owed: it is where its sender put it.
+const OwedHomePrefix = "oh" + DirPathDelimiter
+
+// OwedHomeListKey lists "<asset>|<account>" pairs whose owed-home record
+// sendHome can send, joined by ",", for the bot (as GasSettleListKey lists gas
+// settlements); at most MaxOwedHomeList entries. An entry the account no longer
+// holds is pruned by sendHome owed=1. A record that becomes sendable while the
+// list is full waits in the overflow queue (OwedHomeOverflowPrefix + index,
+// OwedHomeOverflowHeadKey / TailKey) and moves into the list as entries leave
+// it (at most OwedHomeRefillPerExit per exit).
+const OwedHomeListKey = "ohl"
+
+const MaxOwedHomeList = 64
+
+const (
+	OwedHomeOverflowPrefix  = "ohq" + DirPathDelimiter
+	OwedHomeOverflowHeadKey = "ohqh"
+	OwedHomeOverflowTailKey = "ohqt"
+	OwedHomeRefillPerExit   = 4
+	// OwedHomeQueuedMarkPrefix + "<asset>|<account>" marks an entry waiting in
+	// the overflow, so list membership is read from state, not inferred from
+	// today's minimum withdrawal and proof fee (which the owner can change).
+	OwedHomeQueuedMarkPrefix = "ohk" + DirPathDelimiter
+)
+
+// PayoutReturnHoldAccount holds the value of a swap's payout that failed and
+// whose swap back to its Hive sender could not run yet (PAYOUT-1 return hold).
+// No caller can be this account, so only retryPayoutReturn and
+// releasePayoutReturn move it (the BTC bridge's RefundHoldAccount).
+const PayoutReturnHoldAccount = "system:payout-return"
+
+// PayoutReturnPrefix + <id> is one held return (JSON); ids run from
+// PayoutReturnHeadKey (the oldest still held, or beyond) to PayoutReturnTailKey
+// (the next id).
+const (
+	PayoutReturnPrefix  = "phr" + DirPathDelimiter
+	PayoutReturnHeadKey = "phrh"
+	PayoutReturnTailKey = "phrt"
+	// PayoutReturnHeadSkip bounds how many released ids one call steps the
+	// head past.
+	PayoutReturnHeadSkip = 64
+)
+
+// MaxPayoutGasLimit bounds the gas_limit a contract's ETH payout may ask for
+// (a wallet's estimate + 20%). Each in-flight payout has the gas reserve front
+// its signed maximum, so a few payouts at MaxETHGasLimit could tie it up and
+// make every other payout wait. A plain transfer needs 21,000, a new account
+// after Glamsterdam ~207,000, a smart-contract wallet ~30,000-60,000.
+const MaxPayoutGasLimit uint64 = 300_000
+
+// A payout that never reached L1 (its nonce was spent by a roll) is sent again
+// to the same address, its gas paid by the reserve, at most MaxPayoutAttempts
+// sends in all (THORChain LackSigning reschedules up to MaxOutboundAttempts,
+// then swaps back). A held return's swap back keeps the swap's own floor for
+// PayoutFloorFor seconds, then drops 5% a day (nothing waits forever).
+const (
+	MaxPayoutAttempts = 3
+	PayoutFloorFor    = 24 * 60 * 60
+	// PayoutFloorDays: after the first day the floor drops by 1/PayoutFloorDays
+	// (5%) a day, so after PayoutFloorDays more days it is gone.
+	PayoutFloorDays = 20
+)
+
+// OwedHomeHoldAccount holds what is owed home to Ethereum addresses (a swap
+// paid from Ethereum that did not complete, or its payout that came back),
+// recorded per address under OwedHomePrefix: never in the address's Magi
+// balance. No caller can be this account; only sendHome owed=1 moves it, to
+// the address it is owed to.
+const OwedHomeHoldAccount = "system:owed-home"
+
+// OwedHomeRevertPrefix + <asset> + "-" + <account> counts the owed sends to
+// that address that reverted on Ethereum (a blacklisted USDC holder, a
+// contract that refuses ETH). From MaxOwedHomeReverts on, the record stays
+// held but leaves the bot's list, so the keeper does not burn its value in gas
+// on sends that cannot land; sendHome owed=1 can still be called by hand.
+const (
+	OwedHomeRevertPrefix = "ohr" + DirPathDelimiter
+	MaxOwedHomeReverts   = 2
+)

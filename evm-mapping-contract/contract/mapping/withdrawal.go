@@ -133,6 +133,12 @@ type PendingSpend struct {
 	// RefundTo: where a refund goes when a contract withdrew for a user
 	// (QueuedWithdrawal.RefundTo); empty = From.
 	RefundTo string `json:"refund_to,omitempty"`
+	// ReturnAsset: a revert swaps the refund back to this Hive asset and sends
+	// it to RefundTo on Hive (refundRevertedWithdrawal). Payouts only.
+	ReturnAsset string `json:"return_asset,omitempty"`
+	// ReturnMin: the least of ReturnAsset a refund of the whole Amount must
+	// swap back to (scaled to the refund).
+	ReturnMin *big.Int `json:"return_min,omitempty"`
 	// GasCost is the gas-reserve amount (full wei) deducted when this
 	// withdrawal was submitted. Refunded by HandleConfirmSpend's failure
 	// branch (pentest finding EVM-C4). *big.Int + omitempty so ETH paths
@@ -150,6 +156,22 @@ type PendingSpend struct {
 	// for a token, GLAM-1 for ETH; 0 = ERC20TransferGas / ETHTransferGas);
 	// replaceWithdrawal reuses it.
 	GasLimit uint64 `json:"gas_limit,omitempty"`
+	// SignedMaxGas and SignedMaxFeeCap are the largest gas limit and fee cap of
+	// every version the bridge has signed at this nonce (the original, each
+	// replacement, a roll), whatever the reserve could prepay
+	// (EVM-THEFT-FEE-SUBSTITUTION-BLIND-1). 0 on a spend signed before the
+	// fields existed: its content is then checked as before. Two plain
+	// integers, not a big.Int product: every signed version is within both
+	// maxima, so the bound is never tighter than what was signed.
+	SignedMaxGas    uint64 `json:"smg,omitempty"`
+	SignedMaxFeeCap uint64 `json:"smc,omitempty"`
+	// OPTION-2: a contract's payout (Payout) that a roll keeps from L1 is sent
+	// again (Attempt counts its earlier sends).
+	Payout  bool  `json:"payout,omitempty"`
+	Attempt uint8 `json:"attempt,omitempty"`
+	// MaxFee is what is left of a payout's max_fee after this send, the limit
+	// of sending it again (resendPayout). Absent: the caller gave none.
+	MaxFee *big.Int `json:"max_fee,omitempty"`
 }
 
 func StorePendingSpend(ps PendingSpend) {
@@ -634,4 +656,52 @@ func advanceQueueHead() {
 	if head >= tail {
 		resetQueuedDebits()
 	}
+}
+
+// noteSignedFee records a version the bridge is about to have signed at ps's
+// nonce, by its gas limit and fee cap, raising ps.SignedMaxGas and
+// SignedMaxFeeCap. Called at every signing (the queue, and chargeResignGas for
+// each replacement and roll), whatever the reserve could prepay. Tracking
+// starts only at a spend's FIRST signing (first = true, the queue): a spend
+// first signed before this code has no record of its original version, so a
+// later replacement or roll must not start one (the original could still mine
+// above it and read as a theft); it stays unchecked.
+func noteSignedFee(ps *PendingSpend, gas, feeCap uint64, first bool) {
+	if !first && ps.SignedMaxGas == 0 {
+		return
+	}
+	if gas > ps.SignedMaxGas {
+		ps.SignedMaxGas = gas
+	}
+	if feeCap > ps.SignedMaxFeeCap {
+		ps.SignedMaxFeeCap = feeCap
+	}
+}
+
+// gasSubstitution reports a vault-signed tx at ps's nonce whose gas terms no
+// version the bridge signed allowed (EVM-THEFT-FEE-SUBSTITUTION-BLIND-1): not
+// EIP-1559, an access list / authorization list / blob, or a gas limit or fee
+// cap above the largest the bridge signed at this nonce. A
+// copy with the same to/value/data but a huge tip burned vault ETH as gas and
+// was accepted. Every version the bridge signs satisfies this by construction
+// (the bounds are maxima over all of them), so an honest signer never trips
+// it. A spend signed before the fields existed is not checked here.
+func gasSubstitution(ps *PendingSpend, tx *ParsedTx) error {
+	if ps.SignedMaxGas == 0 {
+		return nil
+	}
+	if tx.Type != 2 {
+		return ce.NewContractError(ce.ErrTransaction, "tx type "+strconv.Itoa(int(tx.Type))+" is not the EIP-1559 tx the bridge signed")
+	}
+	if tx.ExtraLists {
+		return ce.NewContractError(ce.ErrTransaction, "tx carries an access list, authorization list or blob the bridge never signs")
+	}
+	if tx.Gas > ps.SignedMaxGas {
+		return ce.NewContractError(ce.ErrTransaction, "tx gas limit above every version the bridge signed")
+	}
+	if tx.GasFeeCap > ps.SignedMaxFeeCap {
+		return ce.NewContractError(ce.ErrTransaction, "tx fee cap "+strconv.FormatUint(tx.GasFeeCap, 10)+
+			" above the "+strconv.FormatUint(ps.SignedMaxFeeCap, 10)+" the bridge signed")
+	}
+	return nil
 }

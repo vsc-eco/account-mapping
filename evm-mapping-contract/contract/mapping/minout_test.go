@@ -19,8 +19,8 @@ func TestA8_SwapForwardsTheDepositorsMinAmountOut(t *testing.T) {
 		instr []string
 		want  string
 	}{
-		{[]string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=900"}, `"min_amount_out":"900"`},
-		{[]string{"min_amount_out=12345678901234567890", "swap_to=hive:bob", "asset_out=hbd"}, `"min_amount_out":"12345678901234567890"`},
+		{[]string{"swap_to=hive:bob", "asset_out=hbd", "min_amount_out=900", "destination_chain=MAGI"}, `"min_amount_out":"900"`},
+		{[]string{"min_amount_out=12345678901234567890", "swap_to=hive:bob", "asset_out=hbd", "destination_chain=MAGI"}, `"min_amount_out":"12345678901234567890"`},
 		{[]string{"swap_to=hive:bob", "asset_out=hbd"}, ""},
 	} {
 		swap := c.want != ""
@@ -32,7 +32,7 @@ func TestA8_SwapForwardsTheDepositorsMinAmountOut(t *testing.T) {
 			ok := `{"ok":true,"result":"{}"}`
 			return &ok
 		})
-		dest := routeDeposit(sender, c.instr, "eth", big.NewInt(1000), 1)
+		dest, _ := routeDeposit(sender, c.instr, "eth", big.NewInt(1000), 1)
 		if !swap {
 			if sent != "" || dest == "" {
 				t.Errorf("%v: a swap without min_amount_out reached the router (%q) or was not credited (dest %q)", c.instr, sent, dest)

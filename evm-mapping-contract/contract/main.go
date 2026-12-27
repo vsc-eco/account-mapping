@@ -514,6 +514,24 @@ func proveCustody(input *string) *string {
 	return &out
 }
 
+// updateTokenRate moves a token's price (units per 1 ETH) to what the pool
+// named by setTokenRateFeed holds at a stored header (TOKEN-RATE-1), in two
+// calls: {"symbol":"usdc","account":{"block_height":H,"account_proof":"<base64
+// nodes>"}}, then {"symbol":"usdc","block_height":H,"storage_proof":"<base64
+// nodes>"} (or both proofs in one call when they fit). Permissionless: the
+// proofs decide.
+//
+//go:wasmexport updateTokenRate
+func updateTokenRate(input *string) *string {
+	var params mapping.UpdateTokenRateParams
+	unmarshalParams(input, &params)
+	out, err := mapping.HandleUpdateTokenRate(&params)
+	if err != nil {
+		ce.CustomAbort(err)
+	}
+	return &out
+}
+
 // proveTokenRoot / proveTokenCustody (C2 for tokens): anyone proves a
 // registered token's storage root at a stored header, then each fund-holding
 // generation's balance against it; the complete set compared with the token's
@@ -576,6 +594,34 @@ func drainWithdrawalQueue(input *string) *string {
 	}
 	out := strconv.Itoa(mapping.DrainWithdrawalQueue(chainId(), p.Max))
 	return &out // how many were issued
+}
+
+// retryPayoutReturn (PAYOUT-1): the bridge's bot (a registered relayer) swaps
+// a held return back to its sender, at its min_out (today's price less 1%) and
+// for the first day never below the swap's own floor.
+//
+//go:wasmexport retryPayoutReturn
+func retryPayoutReturn(input *string) *string {
+	var p mapping.PayoutReturnParams
+	unmarshalParams(input, &p)
+	out, err := mapping.HandleRetryPayoutReturn(p.Id, p.MinOut)
+	if err != nil {
+		ce.CustomAbort(err)
+	}
+	return &out // the swap's amount_out
+}
+
+// releasePayoutReturn (PAYOUT-1): a held return's sender takes it back now, at
+// the least they accept (min_out).
+//
+//go:wasmexport releasePayoutReturn
+func releasePayoutReturn(input *string) *string {
+	var p mapping.PayoutReturnParams
+	unmarshalParams(input, &p)
+	if err := mapping.HandleReleasePayoutReturn(p.Id, p.MinOut, p.To, vault(), chainId()); err != nil {
+		ce.CustomAbort(err)
+	}
+	return nil
 }
 
 // RP-11: the owner of a queued (not yet issued) withdrawal takes it back.
@@ -707,10 +753,24 @@ func depositAddress(_ *string) *string {
 	return &out
 }
 
+// depositAddressV2 is depositAddress for MagiDepositV2, whose recipient takes
+// 256 bytes (AFFILIATE-HBD-1): "" until its code is attested. depositAddress
+// keeps naming MagiDeposit, so a page that knows only v1 keeps working.
+//
+//go:wasmexport depositAddressV2
+func depositAddressV2(_ *string) *string {
+	out := ""
+	if dc, ok := mapping.ActiveDepositAddressV2(); ok {
+		out = crypto.ChecksumHex(dc)
+	}
+	return &out
+}
+
 // attestDepositContract records that a generation's MagiDeposit has code on
 // L1 (I-28), from an account proof of its CREATE2 address at a stored header:
-// {"gen":N,"block_height":H,"account_proof":"<base64 nodes>"}. Permissionless
-// (it records only what the proof shows); a second call is a no-op.
+// {"gen":N,"block_height":H,"account_proof":"<base64 nodes>"}, plus
+// "version":2 for MagiDepositV2. Permissionless (it records only what the
+// proof shows); a second call is a no-op.
 //
 //go:wasmexport attestDepositContract
 func attestDepositContract(input *string) *string {
@@ -744,6 +804,14 @@ func getInfo(input *string) *string {
 	if input != nil && *input != "" {
 		var q struct {
 			Symbol string `json:"symbol"`
+			// Fees: also answer payout_gas_fee (PAYOUT-1), what a payout of
+			// this asset pays for gas now in its base units, for a wallet to
+			// show what arrives. It reads the newest L1 header, so the router's
+			// own getInfo leaves it out.
+			Fees bool `json:"fees"`
+			// GasLimit (ETH): price the payout at the gas_limit the wallet will
+			// send with it (its recipient's estimate); 0 = the default.
+			GasLimit uint64 `json:"gas_limit"`
 		}
 		if json.Unmarshal([]byte(*input), &q) == nil && q.Symbol != "" {
 			var rec map[string]string
@@ -757,6 +825,21 @@ func getInfo(input *string) *string {
 			}
 			if rec != nil {
 				rec["proof_fee"] = mapping.ProofFee(q.Symbol).String()
+				if q.Fees {
+					// Without a fresh L1 header a payout waits for one and is
+					// priced then: the fee is told from the newest header there
+					// is, marked "stale", so a wallet can still say about what
+					// it costs. "" when it cannot be priced at all. payout_gas_wei
+					// is the same fee in wei, what max_fee is given in.
+					rec["payout_gas_fee"] = ""
+					if f, wei, stale := mapping.PayoutGasFee(q.Symbol, q.GasLimit); f != nil {
+						rec["payout_gas_fee"] = f.String()
+						rec["payout_gas_wei"] = wei.String()
+						if stale {
+							rec["stale"] = "1"
+						}
+					}
+				}
 				if b, err := json.Marshal(rec); err == nil {
 					out := string(b)
 					return &out
@@ -1065,8 +1148,8 @@ func dispatchAdmin(action string, payload []byte) {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "registerToken: gas_limit out of range"))
 		}
 		// The token's proving fee stays at most half its minimum deposit, as
-		// setProofFee requires: otherwise raising min_withdrawal, setting a
-		// large fee and lowering it again would let the fee take whole deposits.
+		// setProofFee requires (a bound kept from when deposits paid it; since
+		// DEPOSIT-FREE-1 only withdrawals pay the fee).
 		newFloor := big.NewInt((&mapping.TokenInfo{MinWithdrawal: effMin}).MinDeposit())
 		if mapping.ProofFee(p.Symbol).Cmp(mapping.MaxProofFee(newFloor)) > 0 {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "registerToken: min_withdrawal would put the proving fee above half the minimum deposit; lower the fee first"))
@@ -1114,6 +1197,9 @@ func dispatchAdmin(action string, payload []byte) {
 		if fee.Cmp(mapping.MaxProofFee(floor)) > 0 {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setProofFee: amount above half the asset's minimum deposit"))
 		}
+		if mapping.HasTokenRateFeed(p.Asset) {
+			ce.CustomAbort(ce.NewContractError(ce.ErrIntent, "setProofFee: "+p.Asset+" follows the eth proving fee at its proven rate (setTokenRateFeed): set eth's, or remove the feed"))
+		}
 		mapping.SetProofFee(p.Asset, fee)
 
 	case "setTokenGasRate":
@@ -1133,6 +1219,9 @@ func dispatchAdmin(action string, payload []byte) {
 		}
 		if p.Symbol == "" || p.Symbol == "eth" || mapping.ProofFeeFloor(p.Symbol) == nil {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setTokenGasRate: not a registered token: "+p.Symbol))
+		}
+		if mapping.HasTokenRateFeed(p.Symbol) {
+			ce.CustomAbort(ce.NewContractError(ce.ErrIntent, "setTokenGasRate: "+p.Symbol+"'s rate is proven from its price feed (setTokenRateFeed): remove the feed to set it by hand"))
 		}
 		mapping.SetTokenGasRate(p.Symbol, rate)
 
@@ -1161,9 +1250,9 @@ func dispatchAdmin(action string, payload []byte) {
 		sdk.StateSetObject(constants.RouterContractIdKey, string(payload))
 
 	// setGasReserve REMOVED: the gas reserve is now funded exclusively by the
-	// proof-backed `to_reserve` native-ETH deposit instruction (and the 1% ETH
-	// deposit tax), both of which grow Active("eth") in lockstep with the
-	// reserve. A bare admin write could bump the counter without moving Active,
+	// proof-backed `to_reserve` native-ETH deposit instruction, which grows
+	// Active("eth") in lockstep with the reserve (DEPOSIT-FREE-1: there is no
+	// deposit tax any more; deposits are credited in full, as on the BTC bridge). A bare admin write could bump the counter without moving Active,
 	// breaking the Active == User + Fee + reserve invariant — the source of the
 	// TrackReserveSpend divergence. See mapping.HandleMap's to_reserve branch.
 
@@ -1226,6 +1315,17 @@ func dispatchAdmin(action string, payload []byte) {
 			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setMaxWithdrawPerBlock: unknown asset "+p.Asset))
 		}
 		mapping.SetMaxWithdrawPerBlock(p.Asset, v)
+
+	case "setTokenRateFeed":
+		// TOKEN-RATE-1: the Uniswap v3 pool a token's price in ETH is proven
+		// from {symbol, pool, slot, eth_is_token0}; an empty pool removes it.
+		var p mapping.SetTokenRateFeedParams
+		if err := json.Unmarshal(payload, &p); err != nil {
+			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setTokenRateFeed: payload {symbol, pool, slot, eth_is_token0}"))
+		}
+		if err := mapping.SetTokenRateFeed(&p); err != nil {
+			ce.CustomAbort(err)
+		}
 
 	case "setTokenCustody":
 		// C2 for tokens: where a registered token keeps a holder's balance

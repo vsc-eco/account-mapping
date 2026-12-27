@@ -78,6 +78,7 @@ const (
 //   (setVault and registerPublicKey were removed by A18: the vault is the TSS
 //   primary key's address.)
 //   Operational (7.2K, 6h):          registerToken, registerRouter, setETHGasLimit,
+//                                     setProofFee, setTokenGasRate, setTokenRateFeed,
 //                                     registerRelayer, deregisterRelayer,
 //                                     clearTestnetState (Cluster E coord)
 //   Emergency (0):                   pause, unpause, renewKey (D7)
@@ -94,7 +95,7 @@ func TimelockFor(action string) (uint64, error) {
 		return TimelockTactical, nil
 	case "registerToken", "registerRouter", "setETHGasLimit", "setProofFee", "setTokenGasRate",
 		"registerRelayer", "deregisterRelayer", "clearTestnetState", "setMaxWithdrawPerBlock",
-		"setTokenCustody":
+		"setTokenCustody", "setTokenRateFeed":
 		return TimelockOperational, nil
 	// D7: renewKey only extends the vault key's life and moves nothing. The
 	// key expires after 365 epochs (~91 days), retires 403,200 blocks after
