@@ -126,11 +126,11 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 			return nil
 		}
 
-		// DEPOSIT-FREE-1: a deposit is credited in full, as on the BTC bridge
-		// (no deposit fee; its fee reserve is funded by explicit top-ups) and
-		// THORChain (fees on outbound only). The gas reserve is funded by
-		// to_reserve deposits; the proving fee is charged on withdrawals.
-		credit := amount
+		// DEPOSIT-PROOFFEE-1: the deposit's proof is paid out of it, before
+		// routing, so the credit, a swap or the owed-home hold all work on the
+		// net amount. Supply below keeps the gross amount (the fee is a Magi
+		// balance). No gas-reserve tax: to_reserve top-ups fund the reserve.
+		credit := takeDepositProofFee("eth", amount)
 
 		// MAP-CEI-1: lock the observed slot before routeDeposit calls the DEX
 		// router, so a contract on the router's path that calls map again with
@@ -195,9 +195,12 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		// transfer (a CEX withdrawal looks like this) is credited to nobody: it
 		// is held and owed home, and the bot's keeper sends it back to the
 		// address on Ethereum.
+		// DEPOSIT-PROOFFEE-1: the deposit's proof is paid out of it; the hold
+		// is the net amount (its send home pays the withdrawal fee again).
 		owedTo := crypto.AddressToDID(sender)
-		holdOwedHome(owedTo, tokenInfo.Symbol, amount)
-		logDepositRefund(owedTo, sender, amount, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex), "noinstr")
+		net := takeDepositProofFee(tokenInfo.Symbol, amount)
+		holdOwedHome(owedTo, tokenInfo.Symbol, net)
+		logDepositRefund(owedTo, sender, net, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex), "noinstr")
 		TrackDeposit(tokenInfo.Symbol, amount, new(big.Int))
 		targets.book(tokenInfo.Symbol, amount)
 		// CRIT #8 / W4 Cluster A + CRIT #14 logIndex: lock observed slot

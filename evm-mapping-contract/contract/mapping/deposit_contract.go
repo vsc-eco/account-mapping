@@ -157,7 +157,7 @@ func transferPaysAContractDeposit(logs []ParsedLog, j int, vault [20]byte) bool 
 // handleContractDeposit credits a MagiDeposit deposit: the receipt (base64
 // proof against the stored header's receipts root, leaf = the receipt) must
 // hold, at LogIndex, a Deposit log from the vault's MagiDeposit. It is credited
-// in full like a plain deposit (DEPOSIT-FREE-1); a token must be registered and its
+// less the proving fee like a plain deposit (DEPOSIT-PROOFFEE-1); a token must be registered and its
 // paying Transfer is marked observed too. An invalid recipient is credited to
 // the sender's account (as deposit_to, A5).
 //
@@ -256,7 +256,9 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	}
 	MarkObserved(req.BlockHeight, txHash, uint16(req.LogIndex))
 
-	credited := d.amount // DEPOSIT-FREE-1: credited in full, no tax or proving fee
+	// DEPOSIT-PROOFFEE-1: the deposit's proof is paid out of it (ETH and
+	// token, explicit or routed); supply below keeps the gross amount.
+	credited := takeDepositProofFee(asset, d.amount)
 	if explicit {
 		IncBalance(d.recipient, asset, credited)
 		logDepositCredit(d.recipient, d.sender, credited, asset, req.BlockHeight, uint64(req.TxIndex))
