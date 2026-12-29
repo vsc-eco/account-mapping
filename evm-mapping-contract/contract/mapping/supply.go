@@ -92,7 +92,7 @@ func SetSupply(asset string, s Supply) {
 // userAmount    — the portion credited to the depositor's ledger balance.
 // reserveAmount — the portion diverted to the gas reserve (0 since
 //
-//	DEPOSIT-FREE-1: a deposit is credited in full). It stays in custody, so
+//	DEPOSIT-FREE-1 removed the deposit tax). It stays in custody, so
 //	Active includes it, but it is NOT user-attributed and NOT
 //	a Magi revenue fee — Fee is untouched. The reserve
 //	counter itself is maintained separately (addGasReserve).

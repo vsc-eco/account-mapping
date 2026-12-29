@@ -31,14 +31,35 @@ func SetProofFee(asset string, fee *big.Int) {
 }
 
 // MaxProofFee is the highest proving fee setProofFee takes for an asset: half
-// its smallest creditable deposit (a bound kept from when deposits paid it;
-// since DEPOSIT-FREE-1 only withdrawals do).
+// its smallest creditable deposit, so a deposit at the floor still credits its
+// sender most of it (DEPOSIT-PROOFFEE-1).
 func MaxProofFee(minDeposit *big.Int) *big.Int {
 	return new(big.Int).Div(minDeposit, big.NewInt(2))
 }
 
-// DEPOSIT-FREE-1: deposits pay no proving fee (they are credited in full, as
-// on the BTC bridge); the fee is charged on withdrawals only.
+// DEPOSIT-PROOFFEE-1 (owner 12-27: "proof payment on all actions that need
+// proofs"): a deposit needs a proof like a withdrawal, so it pays asset's
+// proving fee out of its credit (takeDepositProofFee) and a withdrawal pays it
+// on top of its debit (chargeWithdrawalProofFee). A to_reserve top-up pays
+// nothing. (DEPOSIT-FREE-1, 11-20, had made deposits free; it also removed the
+// 1% gas-reserve deposit tax, which stays removed.)
+
+// takeDepositProofFee pays the proving fee out of a deposit's credit to
+// ProofFeeRecipient and returns what is left for the depositor (nothing when
+// the credit is smaller than the fee; MaxProofFee keeps it at most half the
+// smallest creditable deposit). Supply is unchanged: the recipient's balance
+// is user supply like any other.
+func takeDepositProofFee(asset string, credit *big.Int) *big.Int {
+	fee := ProofFee(asset)
+	if fee.Cmp(credit) > 0 {
+		fee.Set(credit)
+	}
+	if fee.Sign() > 0 {
+		IncBalance(constants.ProofFeeRecipient, asset, fee)
+		sdk.Log("prooffee|deposit|a=" + asset + "|s=" + fee.String())
+	}
+	return new(big.Int).Sub(credit, fee)
+}
 
 // chargeWithdrawalProofFee moves asset's proving fee from payer to
 // ProofFeeRecipient (a Magi transfer; supply is unchanged). The caller checks
