@@ -100,7 +100,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		if err != nil {
 			return err
 		}
-		if err := targets.refuse(sender); err != nil {
+		mark := targets.heldMark(req.BlockHeight, txHash, uint16(req.TxIndex))
+		if err := targets.refuse(sender); err != nil && mark == 0 {
 			return err
 		}
 
@@ -130,6 +131,13 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 			MarkObserved(req.BlockHeight, txHash, uint16(req.TxIndex))
 			return nil
 		}
+		if mark > 0 {
+			if err := targets.takeHeld(mark, req, txHash, uint16(req.TxIndex), "eth", amount); err != nil {
+				return err
+			}
+		} else if targets.holdLate(req, txHash, uint16(req.TxIndex), sender, "eth", amount) {
+			return nil
+		}
 
 		// DEPOSIT-PROOFFEE-1: the deposit's proof is paid out of it, before
 		// routing, so the credit, a swap or the owed-home hold all work on the
@@ -157,8 +165,10 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 				logDepositCredit(dest, sender, credit, "eth", req.BlockHeight, uint64(req.TxIndex))
 			}
 		}
-		TrackDeposit("eth", amount, new(big.Int))
-		targets.book("eth", amount)
+		if mark == 0 { // else counted and booked when it was held
+			TrackDeposit("eth", amount, new(big.Int))
+			targets.book("eth", amount)
+		}
 		return nil
 
 	case "erc20":
@@ -179,7 +189,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		if err != nil {
 			return err
 		}
-		if err := targets.refuse(sender); err != nil {
+		mark := targets.heldMark(req.BlockHeight, txHash, uint16(req.LogIndex))
+		if err := targets.refuse(sender); err != nil && mark == 0 {
 			return err
 		}
 
@@ -187,8 +198,15 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		if amount.Sign() <= 0 {
 			return ce.NewContractError(ce.ErrArithmetic, "deposit amount invalid")
 		}
-		if err := checkMinDeposit(tokenInfo.Symbol, amount, tokenInfo.MinDeposit()); err != nil {
+		if err := checkMinDeposit(tokenInfo.Symbol, amount, tokenInfo.MinDeposit()); err != nil && mark == 0 {
 			return err
+		}
+		if mark > 0 {
+			if err := targets.takeHeld(mark, req, txHash, uint16(req.LogIndex), tokenInfo.Symbol, amount); err != nil {
+				return err
+			}
+		} else if targets.holdLate(req, txHash, uint16(req.LogIndex), sender, tokenInfo.Symbol, amount) {
+			return nil
 		}
 
 		// review6 follow-up: a standard ERC-20 transfer exposes no
@@ -206,8 +224,10 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		net := takeDepositProofFee(tokenInfo.Symbol, amount)
 		holdOwedHome(owedTo, tokenInfo.Symbol, net)
 		logDepositRefund(owedTo, sender, net, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex), "noinstr")
-		TrackDeposit(tokenInfo.Symbol, amount, new(big.Int))
-		targets.book(tokenInfo.Symbol, amount)
+		if mark == 0 { // else counted and booked when it was held
+			TrackDeposit(tokenInfo.Symbol, amount, new(big.Int))
+			targets.book(tokenInfo.Symbol, amount)
+		}
 		// CRIT #8 / W4 Cluster A + CRIT #14 logIndex: lock observed slot
 		// only after routing + credit succeed.
 		MarkObserved(req.BlockHeight, txHash, uint16(req.LogIndex))
@@ -1473,9 +1493,10 @@ func routeDeposit(sender [20]byte, instructions []string, asset string, amount *
 	return fallback()
 }
 
+// isPaused: the owner paused the bridge, or a theft report is open (clearTheftHalt).
 func isPaused() bool {
 	data := sdk.StateGetObject(constants.PausedKey)
-	return data != nil && *data == "1"
+	return data != nil && *data == "1" || TheftHalted()
 }
 
 // tryCallError is the reason a failed try/catch ContractCall gives, for a log

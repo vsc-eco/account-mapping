@@ -95,7 +95,7 @@ func VerifyETHDeposit(
 	txHash = crypto.Keccak256Hash(rawBytes)
 
 	// Check not already observed
-	if IsObserved(req.BlockHeight, txHash, uint16(req.TxIndex)) {
+	if IsObserved(req.BlockHeight, txHash, uint16(req.TxIndex)) && heldMark(req.BlockHeight, txHash, uint16(req.TxIndex)) == 0 {
 		return sender, nil, nil, txHash, ErrAlreadyObserved
 	}
 
@@ -247,7 +247,7 @@ func VerifyERC20Deposit(
 	}
 	txHash = crypto.Keccak256Hash(append(receiptBytes, txIndexBytes...))
 
-	if IsObserved(req.BlockHeight, txHash, uint16(req.LogIndex)) {
+	if IsObserved(req.BlockHeight, txHash, uint16(req.LogIndex)) && heldMark(req.BlockHeight, txHash, uint16(req.LogIndex)) == 0 {
 		return sender, nil, txHash, ErrAlreadyObserved
 	}
 

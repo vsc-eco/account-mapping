@@ -186,7 +186,7 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	if req.LogIndex > 10000 {
 		return ce.NewContractError(ce.ErrInput, "log_index out of range")
 	}
-	if IsObserved(req.BlockHeight, txHash, uint16(req.LogIndex)) {
+	if IsObserved(req.BlockHeight, txHash, uint16(req.LogIndex)) && heldMark(req.BlockHeight, txHash, uint16(req.LogIndex)) == 0 {
 		return ErrAlreadyObserved
 	}
 	logs, err := parseReceiptLogs(receipt)
@@ -208,7 +208,8 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	if d.amount.Sign() <= 0 {
 		return ce.NewContractError(ce.ErrInput, "deposit amount must be positive")
 	}
-	if err := targets.refuse(d.sender); err != nil {
+	mark := targets.heldMark(req.BlockHeight, txHash, uint16(req.LogIndex))
+	if err := targets.refuse(d.sender); err != nil && mark == 0 {
 		return err
 	}
 	// EXPLICIT-1 (owner 12-02, THORChain router model): a recipient that is a
@@ -236,14 +237,14 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 		if info == nil {
 			return ErrInvalidToken
 		}
-		if err := checkMinDeposit(info.Symbol, d.amount, info.MinDeposit()); err != nil {
+		if err := checkMinDeposit(info.Symbol, d.amount, info.MinDeposit()); err != nil && mark == 0 {
 			return err
 		}
 		paired = pairedTransfer(logs, int(req.LogIndex), d, vault)
 		if paired < 0 {
 			return ce.NewContractError(ce.ErrInput, "the deposit's token transfer to the vault is not in the receipt")
 		}
-		if IsObserved(req.BlockHeight, txHash, uint16(paired)) {
+		if IsObserved(req.BlockHeight, txHash, uint16(paired)) && mark == 0 {
 			return ErrAlreadyObserved
 		}
 		asset = info.Symbol
@@ -253,6 +254,13 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 	// processed. Nothing below returns an error; an abort reverts the slots.
 	if paired >= 0 {
 		MarkObserved(req.BlockHeight, txHash, uint16(paired))
+	}
+	if mark > 0 {
+		if err := targets.takeHeld(mark, req, txHash, uint16(req.LogIndex), asset, d.amount); err != nil {
+			return err
+		}
+	} else if targets.holdLate(req, txHash, uint16(req.LogIndex), d.sender, asset, d.amount) {
+		return nil
 	}
 	MarkObserved(req.BlockHeight, txHash, uint16(req.LogIndex))
 
@@ -274,7 +282,9 @@ func handleContractDeposit(req *VerificationRequest, targets *depositTargetSet, 
 			}
 		}
 	}
-	TrackDeposit(asset, d.amount, new(big.Int))
-	targets.book(asset, d.amount)
+	if mark == 0 { // else counted and booked when it was held
+		TrackDeposit(asset, d.amount, new(big.Int))
+		targets.book(asset, d.amount)
+	}
 	return nil
 }

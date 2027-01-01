@@ -451,6 +451,14 @@ const (
 	ETHSweptPrefix         = "vse" + DirPathDelimiter
 )
 
+// SweptUpToPrefix (vsu-{gen}-{asset}) is how far a replaced generation's asset has reached
+// the vault in use, and LateDepositHoldAccount holds what is still on the way: deposits
+// mined after their vault was replaced (mapping/late_deposit.go).
+const (
+	SweptUpToPrefix        = "vsu" + DirPathDelimiter
+	LateDepositHoldAccount = "system:late-deposit"
+)
+
 // Migration sweeps (A01): ms-{gen}-{nonce} → JSON sweep record; MigrationSweepsKey
 // lists the open ones ("{gen}-{nonce}", '|'-joined), which the node scans to
 // scope a retiring key's signatures; msn-{gen} is the next L1 nonce of a

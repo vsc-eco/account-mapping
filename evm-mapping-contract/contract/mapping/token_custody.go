@@ -375,7 +375,7 @@ func HandleProveTokenCustody(p *ProveTokenCustodyParams) (string, error) {
 		held.Add(held, b)
 	}
 	sdk.StateDeleteObject(constants.TokenCustodyProofPrefix + p.Asset)
-	return custodyVerdict(p.Asset, cp.height, held, GetSupply(p.Asset).Active, cfg.Gap)
+	return custodyVerdict(p.Asset, cp.height, held, creditedCustody(p.Asset), cfg.Gap)
 }
 
 // custodyVerdict compares what an asset's vault addresses hold with its

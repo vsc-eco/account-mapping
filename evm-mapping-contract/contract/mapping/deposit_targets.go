@@ -10,8 +10,9 @@ import (
 // A01: a deposit is credited when it paid any fund-holding generation's address
 // (Active, Retiring, Draining or Inactive), or that generation's MagiDeposit, as
 // the BTC contract keeps every fund-holding generation's address matchable. A
-// late deposit to a superseded generation is credited like any other and booked
-// to that generation, so the migration sweeps it and the purge waits for it.
+// late deposit to a superseded generation is booked to that generation, so the
+// migration sweeps it and the purge waits for it, and credited after the sweep
+// (late_deposit.go).
 // Pending (no funds sent there yet) and Purged (address retired) generations
 // are not credited.
 
@@ -142,7 +143,7 @@ func (t *depositTargetSet) refuse(sender [20]byte) error {
 	if t.ownAddress(sender) {
 		return errOwnTransfer
 	}
-	if g := t.find(t.matched); g != nil && isSupersededStatus(g.Status) && t.l1 > uint64(g.RetiredHeight) && theftProvenNonce(g.Generation) > 0 {
+	if t.afterReplaced() && theftProvenNonce(t.find(t.matched).Generation) > 0 {
 		return errReportedVault
 	}
 	return nil

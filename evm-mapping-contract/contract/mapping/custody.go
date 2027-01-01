@@ -190,7 +190,7 @@ func HandleProveCustody(p *ProveCustodyParams) (string, error) {
 	}
 	sdk.StateDeleteObject(constants.CustodyProofKey)
 	gap, _ := new(big.Int).SetString(constants.DefaultCustodyGapWei, 10)
-	return custodyVerdict(constants.NativeAsset, h, held, GetSupply(constants.NativeAsset).Active, gap)
+	return custodyVerdict(constants.NativeAsset, h, held, creditedCustody(constants.NativeAsset), gap)
 }
 
 // SetCustodyCheck is the owner's switch: off refuses custody proofs (ETH and
