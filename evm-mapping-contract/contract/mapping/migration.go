@@ -186,30 +186,39 @@ type AccountProof struct {
 // ProvenAccount returns an address's nonce and balance at a stored header. An
 // account the trie does not hold is a fresh one: nonce 0, balance 0.
 func ProvenAccount(p *AccountProof, addr [20]byte) (uint64, *big.Int, error) {
+	nonce, balance, _, err := provenAccountCode(p, addr)
+	return nonce, balance, err
+}
+
+// provenAccountCode is ProvenAccount, and the hash of the address's code ("": none).
+func provenAccountCode(p *AccountProof, addr [20]byte) (nonce uint64, balance *big.Int, code string, err error) {
 	header := blocklist.GetHeader(p.BlockHeight)
 	if header == nil {
-		return 0, nil, ErrBlockNotFound
+		return 0, nil, "", ErrBlockNotFound
 	}
 	raw, err := base64.StdEncoding.DecodeString(p.Proof)
 	if err != nil || len(raw) == 0 {
-		return 0, nil, ce.NewContractError(ce.ErrInput, "account_proof must be base64 (concatenated state-trie nodes)")
+		return 0, nil, "", ce.NewContractError(ce.ErrInput, "account_proof must be base64 (concatenated state-trie nodes)")
 	}
 	val, err := mpt.VerifyProof(header.StateRoot, crypto.Keccak256(addr[:]), splitProofNodes(raw))
 	if err != nil {
-		return 0, nil, ce.Prepend(err, "account proof")
+		return 0, nil, "", ce.Prepend(err, "account proof")
 	}
 	if len(val) == 0 {
-		return 0, new(big.Int), nil
+		return 0, new(big.Int), "", nil
 	}
 	items, err := rlp.DecodeList(val)
 	if err != nil || len(items) != 4 {
-		return 0, nil, ce.NewContractError(ce.ErrInput, "account proof: not an account record")
+		return 0, nil, "", ce.NewContractError(ce.ErrInput, "account proof: not an account record")
 	}
-	nonce, err := items[0].AsUint64Checked()
+	nonce, err = items[0].AsUint64Checked()
 	if err != nil {
-		return 0, nil, ce.NewContractError(ce.ErrInput, "account proof: bad nonce")
+		return 0, nil, "", ce.NewContractError(ce.ErrInput, "account proof: bad nonce")
 	}
-	return nonce, new(big.Int).SetBytes(items[1].AsBytes()), nil
+	if h := items[3].AsBytes(); string(h) != string(crypto.Keccak256(nil)) {
+		code = hex.EncodeToString(h)
+	}
+	return nonce, new(big.Int).SetBytes(items[1].AsBytes()), code, nil
 }
 
 func lastBookedKey(gen uint32) string {
@@ -232,6 +241,44 @@ func lastBookedHeight(gen uint32) uint64 {
 	return 0
 }
 
+// sweepOrder is v's place in the queue: the highest goes first, then the oldest.
+// One that may have to wait must not hold up the others: -1 with a sweep open (one
+// to an older vault stays open for good), and with a token its ETH up to 0.02, which
+// pays that sweep's gas at about 150 gwei (short of it, it waits for a top-up).
+// Late deposits come after one that was never empty and has any ETH.
+func sweepOrder(v *Vault) *big.Int {
+	if hasOpenSweep(v.Generation) {
+		return big.NewInt(-1)
+	}
+	enough := big.NewInt(20 * constants.MinETHDeposit)
+	eth, order := VaultBook(v.Generation, constants.NativeAsset), enough
+	for _, sym := range RegisteredSymbols() {
+		if eth.Cmp(enough) < 0 && VaultBook(v.Generation, sym).Sign() > 0 {
+			order = eth
+		}
+	}
+	if eth.Sign() > 0 && !holdsLateOnly(v) {
+		order = new(big.Int).Add(order, enough)
+	}
+	return order
+}
+
+// withdrawalsAwaitOldVaults: the vault in use cannot pay the queue without what the old
+// ones hold (activeGenCovers: Active + queued - old books < queued), or not the ETH for
+// its gas.
+func withdrawalsAwaitOldVaults() bool {
+	short := func(asset string, spare int64) bool {
+		old := SupersededBookTotal(asset)
+		return old.Sign() > 0 && old.Add(old, big.NewInt(spare)).Cmp(GetSupply(asset).Active) > 0
+	}
+	for _, a := range vaultAssets() {
+		if QueuedDebit(a).Sign() > 0 && (short(a, 0) || short(constants.NativeAsset, 20*constants.MinETHDeposit)) {
+			return true
+		}
+	}
+	return false
+}
+
 // migrationTarget is the first funded Retiring, else Draining, generation (BTC
 // SHADOW R0: an empty one never shadows a funded one) and the active successor.
 func migrationTarget() (target *Vault, successor *Vault, vaults VaultRegistry, err error) {
@@ -240,15 +287,20 @@ func migrationTarget() (target *Vault, successor *Vault, vaults VaultRegistry, e
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// While a key is prepared a late deposit waits, so that activateKey meets no
+	// open sweep. Not when it is
+	// what queued withdrawals wait for.
+	lateWaits := firstVaultWithStatus(vaults, VaultStatusPending) >= 0 && !withdrawalsAwaitOldVaults()
+	var best *big.Int
 	for _, want := range []VaultStatus{VaultStatusRetiring, VaultStatusDraining} {
 		for i := range vaults {
-			if vaults[i].Status == want && genFunded(vaults[i].Generation) {
-				target = &vaults[i]
-				break
+			gen := vaults[i].Generation
+			if vaults[i].Status != want || !genFunded(gen) || (lateWaits && holdsLateOnly(&vaults[i])) {
+				continue
 			}
-		}
-		if target != nil {
-			break
+			if o := sweepOrder(&vaults[i]); best == nil || o.Cmp(best) > 0 {
+				target, best = &vaults[i], o
+			}
 		}
 	}
 	for i := range vaults {
@@ -288,6 +340,9 @@ func HandleMigrateVault(chainId uint64, ethProof *AccountProof) (string, error) 
 	if successor == nil {
 		return "", ce.NewContractError(ce.ErrTransaction, "no active successor vault to migrate into")
 	}
+	if ActiveVaultReported() {
+		return "", ce.NewContractError(ce.ErrTransaction, "a theft report names the active vault: activate a new key first, nothing is swept into this one")
+	}
 	// No funds move into the successor until its key has been handed on by a
 	// reshare since its keygen (BTC migrateVault; TssGetKey field 5).
 	if p := tssKeyParts(VaultKeyName(successor.Generation)); !(len(p) >= 5 && p[0] == "active" && p[4] == "1") {
@@ -300,6 +355,11 @@ func HandleMigrateVault(chainId uint64, ethProof *AccountProof) (string, error) 
 	}
 	if err := requireSweepKey(gen); err != nil {
 		return "", err
+	}
+	// Numbers a report shows as used on Ethereum are skipped, or what is left
+	// here could never move (THORChain takes the next number from the chain).
+	if n := theftProvenNonce(gen); n > SweepNonce(gen) {
+		setSweepNonce(gen, n)
 	}
 	successorAddr, ok := GenAddress(successor)
 	if !ok {
@@ -324,7 +384,7 @@ func HandleMigrateVault(chainId uint64, ethProof *AccountProof) (string, error) 
 	var eth *ethSweepPlan
 	if ethProof == nil {
 		if ethBook.Cmp(keep) > 0 {
-			return "", ce.NewContractError(ce.ErrInput, "the ETH sweep is next: send eth_proof (an account proof of the retiring address)")
+			return "", ce.NewContractError(ce.ErrInput, "the ETH sweep is next: send eth_proof (an account proof of the retiring address "+crypto.AddressToHex(retiringAddr)+")")
 		}
 		if len(plans) == 0 {
 			if stuck != "" {
@@ -675,7 +735,7 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 	if err != nil {
 		return ce.Prepend(err, "parse proven tx")
 	}
-	if tx.Nonce != r.Nonce || tx.ChainId != chainId {
+	if tx.Nonce != r.Nonce || tx.ChainId != chainId && tx.ChainId != 0 {
 		return ce.NewContractError(ce.ErrTransaction, "tx nonce or chain does not match the sweep")
 	}
 	vaults, _, _, err := LoadVaultState()
@@ -712,8 +772,12 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 		// the sweep's authorized nonce, on this chain, in a verified header, yet
 		// none of the versions the bridge signed: a substitute the count-based
 		// gate cannot see. Halt (the call succeeds so the flag persists); the
-		// sweep stays open.
-		haltForSubstitutedSpend("sweep", r.Nonce, from, req.BlockHeight, "tx does not match any signed version of the sweep")
+		// sweep stays open until the owner has cleared it. No version of it can
+		// ever be mined, so it is closed then, and what is left at the address goes
+		// with the next migrateVault.
+		if haltForSubstitutedSpend("sweep", r.Nonce, from, req.BlockHeight, "tx does not match any signed version of the sweep") {
+			closeSweep(r)
+		}
 		return nil
 	}
 
@@ -736,9 +800,8 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 	succeeded := items[0].AsUint64() == 1
 	to, _ := crypto.HexToAddress(r.To)
 	if succeeded && r.Kind == sweepKindToken {
-		amt, _ := new(big.Int).SetString(r.Amount, 10)
 		logs, lerr := parseReceiptLogs(receipt)
-		if lerr != nil || !receiptHasTransfer(logs, tx.To, from, to, amt) {
+		if lerr != nil || !receiptHasTransfer(logs, tx.To, from, to) {
 			// A36: status 1 without the transfer (a token that returns false).
 			succeeded = false
 		}
@@ -789,14 +852,17 @@ func bookSweepAtDestination(r *SweepRecord, minedValue string, minedBlock uint64
 	}
 }
 
-func receiptHasTransfer(logs []ParsedLog, token, from, to [20]byte, amt *big.Int) bool {
+// receiptHasTransfer reports whether token moved anything from from to to. The
+// amount is not compared: the call itself is the one the bridge signed, and a
+// token that keeps a fee or rounds logs less than it, although the vault paid.
+func receiptHasTransfer(logs []ParsedLog, token, from, to [20]byte) bool {
 	for _, l := range logs {
 		if l.Address != token || len(l.Topics) < 3 || l.Topics[0] != TransferEventSig || len(l.Data) != 32 {
 			continue
 		}
 		f, ok1 := topicAddress(l.Topics[1])
 		t, ok2 := topicAddress(l.Topics[2])
-		if ok1 && ok2 && f == from && t == to && new(big.Int).SetBytes(l.Data).Cmp(amt) == 0 {
+		if ok1 && ok2 && f == from && t == to && new(big.Int).SetBytes(l.Data).Sign() > 0 {
 			return true
 		}
 	}

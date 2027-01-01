@@ -66,8 +66,9 @@ func (w *migWorld) twoAccounts(a [20]byte, balA *big.Int, b [20]byte, balB *big.
 }
 
 // C2: every fund-holding generation proven at one header; a shortfall over
-// the gap halts ("si"), a later full custody lifts it; partial proofs wait.
-func TestC2_CustodyProofHaltsAndLifts(t *testing.T) {
+// the gap halts ("si"); a later full custody does not lift it, the owner does;
+// partial proofs wait.
+func TestC2_CustodyProofHaltsOwnerLifts(t *testing.T) {
 	w := newMigWorld(t) // gen 0 retiring, gen 1 active; booked custody 3.5 ETH
 	prove := func(gen uint32, p *AccountProof) (string, error) {
 		return HandleProveCustody(&ProveCustodyParams{Gen: gen, Proof: p})
@@ -100,9 +101,11 @@ func TestC2_CustodyProofHaltsAndLifts(t *testing.T) {
 	if !found {
 		t.Fatal("no security log for the shortfall")
 	}
-	if _, err := both("1000000000000000000", "2500000000000000000"); err != nil || SolvencyHalted() {
-		t.Fatalf("custody back: %v halted=%v", err, SolvencyHalted())
+	if _, err := both("1000000000000000000", "2500000000000000000"); err == nil || !strings.Contains(err.Error(), "owner lifts") || !SolvencyHalted() {
+		t.Fatalf("custody back: %v halted=%v, want the halt kept for the owner", err, SolvencyHalted())
 	}
+	SetCustodyCheck(false)
+	SetCustodyCheck(true)
 	if _, ok := sdk.TestStateGet(constants.SolvencyHaltKey); ok {
 		t.Fatal("lifted by writing a value, not by deletion (the node reads any value as a halt)")
 	}
@@ -147,8 +150,12 @@ func TestC2_CustodyProofRefusals(t *testing.T) {
 		t.Fatalf("custody check off: %v", err)
 	}
 	SetCustodyCheck(true)
+	if err := prove(1, p1); err == nil || !strings.Contains(err.Error(), "not newer than block") {
+		t.Fatalf("a block the owner has already cleared: %v", err)
+	}
+	_, p1 = w.twoAccounts(w.gen0, wei("1"), w.gen1, wei("1"))
 	if err := prove(1, p1); err != nil {
-		t.Fatalf("custody check back on: %v", err)
+		t.Fatalf("custody check back on, a newer block: %v", err)
 	}
 }
 

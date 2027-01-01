@@ -235,9 +235,9 @@ func TestEXPLICIT1_MagiDepositUnusableInstructionsAreOwedHome(t *testing.T) {
 }
 
 // A plain deposit at or below its own proving fee can never be sent home: it is
-// fee (THORChain keeps a refund below its outbound fee). The hold is credited
-// before the debt is recorded, so the dust really leaves the hold for the gas
-// reserve instead of sitting on it with no record.
+// fee (THORChain keeps a refund below its outbound fee). DEPOSIT-PROOFFEE-1:
+// the deposit's own proving fee (capped at the deposit) now takes all of it,
+// so nothing is held or owed and nothing reaches the gas reserve.
 func TestEXPLICIT1_DustPlainDepositLeavesTheHold(t *testing.T) {
 	w := newRP7World(t)
 	SetProofFee("eth", big.NewInt(3e15))
@@ -249,8 +249,8 @@ func TestEXPLICIT1_DustPlainDepositLeavesTheHold(t *testing.T) {
 	if getOwedHome(did, "eth").Sign() != 0 || GetBalance(constants.OwedHomeHoldAccount, "eth").Sign() != 0 {
 		t.Fatalf("owed %s hold %s, want both 0 (dust is fee)", getOwedHome(did, "eth"), GetBalance(constants.OwedHomeHoldAccount, "eth"))
 	}
-	if getGasReserve().Cmp(big.NewInt(2e15)) != 0 {
-		t.Fatalf("gas reserve %s, want the 2e15 dust", getGasReserve())
+	if feeBalance("eth").Cmp(big.NewInt(2e15)) != 0 || getGasReserve().Sign() != 0 {
+		t.Fatalf("fee account %s, gas reserve %s; want the 2e15 dust as the deposit's fee and no reserve", feeBalance("eth"), getGasReserve())
 	}
 	ethInvariant(t, "after a dust plain deposit")
 }

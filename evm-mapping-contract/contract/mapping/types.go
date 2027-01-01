@@ -188,6 +188,7 @@ type L1ProofOfDrop struct {
 const (
 	L1ProofTypeRevertedReceipt = "reverted_receipt"
 	L1ProofTypeBlockInclusion  = "block_inclusion_without_tx"
+	L1ProofTypeTheftCleared    = "theft_cleared" // clearNonce only, with tx_nonce
 )
 
 // W4 Cluster E payload structs for the new wasmexports. The handler-side

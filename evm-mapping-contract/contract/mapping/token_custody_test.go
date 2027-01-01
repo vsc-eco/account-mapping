@@ -178,8 +178,8 @@ func stateHas(key string) bool {
 }
 
 // A token's custody: held, more than the gap short (its flag, "si", a
-// security log naming it), then held again lifts both by deletion.
-func TestTC_TokenCustodyHaltsAndLifts(t *testing.T) {
+// security log naming it); held again keeps both, the owner lifts by deletion.
+func TestTC_TokenCustodyHaltsOwnerLifts(t *testing.T) {
 	w := tokenWorld(t)
 	if out, err := w.proveUsdc(wei("200000000"), wei("300000000")); err != nil || SolvencyHalted() || !strings.Contains(out, "custody held") || !strings.Contains(out, "(usdc)") {
 		t.Fatalf("500 USDC held for 500 booked: %q %v halted=%v", out, err, SolvencyHalted())
@@ -201,16 +201,19 @@ func TestTC_TokenCustodyHaltsAndLifts(t *testing.T) {
 	if !found {
 		t.Fatal("no security log naming usdc")
 	}
-	if _, err := w.proveUsdc(wei("0"), wei("500000000")); err != nil || SolvencyHalted() || AssetShort("usdc") {
-		t.Fatalf("custody back: %v halted=%v", err, SolvencyHalted())
+	if _, err := w.proveUsdc(wei("0"), wei("500000000")); err == nil || !strings.Contains(err.Error(), "owner lifts") || !SolvencyHalted() || !AssetShort("usdc") {
+		t.Fatalf("custody back: %v halted=%v, want the halt kept for the owner", err, SolvencyHalted())
 	}
+	SetCustodyCheck(false)
+	SetCustodyCheck(true)
 	if stateHas(constants.SolvencyHaltKey) || stateHas(constants.AssetShortPrefix+"usdc") {
 		t.Fatal("lifted by writing a value, not by deletion")
 	}
 }
 
-// One asset's held verdict never lifts another asset's halt, both ways.
-func TestTC_OneAssetNeverLiftsAnother(t *testing.T) {
+// No held verdict lifts a halt, not the asset's own and not another's; while
+// one asset is short, another can still be judged. The owner lifts both.
+func TestTC_NoAssetLiftsAHalt(t *testing.T) {
 	w := tokenWorld(t)
 	// USDC short, ETH held: still halted.
 	if _, err := w.proveUsdc(wei("0"), wei("100000000")); err != nil || !SolvencyHalted() {
@@ -226,20 +229,21 @@ func TestTC_OneAssetNeverLiftsAnother(t *testing.T) {
 	if _, err := w.proveEth("0", "1000000000000000000"); err != nil || !AssetShort(constants.NativeAsset) {
 		t.Fatalf("eth short: %v", err)
 	}
-	if _, err := w.proveUsdc(wei("0"), wei("500000000")); err != nil || AssetShort("usdc") {
+	if _, err := w.proveUsdc(wei("0"), wei("500000000")); err == nil || !AssetShort("usdc") {
 		t.Fatalf("usdc held: %v", err)
 	}
-	if !SolvencyHalted() {
-		t.Fatal("USDC's held proof lifted ETH's halt")
-	}
-	// ETH held: nothing short, lifted.
-	if out, err := w.proveEth("1000000000000000000", "2500000000000000000"); err != nil || SolvencyHalted() {
+	if out, err := w.proveEth("1000000000000000000", "2500000000000000000"); err == nil || !SolvencyHalted() {
 		t.Fatalf("both held: %q %v halted=%v", out, err, SolvencyHalted())
+	}
+	SetCustodyCheck(false)
+	SetCustodyCheck(true)
+	if SolvencyHalted() || AssetShort("usdc") || AssetShort(constants.NativeAsset) {
+		t.Fatal("the owner's switch left a halt")
 	}
 }
 
 // A bridge updated from the ETH-only proof may hold "si" with no per-asset
-// flag: it is ETH's, so a token's held verdict leaves it, ETH's lifts it.
+// flag: it is ETH's. No proof lifts it, the owner does.
 func TestTC_LegacyHaltIsEths(t *testing.T) {
 	w := tokenWorld(t)
 	sdk.StateSetObject(constants.SolvencyHaltKey, "900")
@@ -252,8 +256,12 @@ func TestTC_LegacyHaltIsEths(t *testing.T) {
 	if v, _ := sdk.TestStateGet(constants.AssetShortPrefix + constants.NativeAsset); v != "900" {
 		t.Fatalf("legacy halt not adopted as ETH's: %q", v)
 	}
-	if _, err := w.proveEth("1000000000000000000", "2500000000000000000"); err != nil || SolvencyHalted() {
+	if _, err := w.proveEth("1000000000000000000", "2500000000000000000"); err == nil || !SolvencyHalted() {
 		t.Fatalf("ETH held: %v halted=%v", err, SolvencyHalted())
+	}
+	SetCustodyCheck(false)
+	if SolvencyHalted() {
+		t.Fatal("the owner's switch left the legacy halt")
 	}
 }
 
@@ -283,6 +291,8 @@ func TestTC_FlagBitMasked(t *testing.T) {
 	if _, err := w.proveUsdc(wei("0"), g1); err != nil || !AssetShort("usdc") {
 		t.Fatalf("flagged 100 USDC of 500 booked: %v short=%v", err, AssetShort("usdc"))
 	}
+	SetCustodyCheck(false)
+	SetCustodyCheck(true)
 	g1 = new(big.Int).Add(flag, wei("500000000"))
 	if _, err := w.proveUsdc(wei("0"), g1); err != nil || AssetShort("usdc") {
 		t.Fatalf("flagged 500 USDC of 500 booked: %v short=%v", err, AssetShort("usdc"))
@@ -396,8 +406,13 @@ func TestTC_Refusals(t *testing.T) {
 		t.Fatalf("custody check off: %v", err)
 	}
 	SetCustodyCheck(true)
+	if err := root(final); err == nil || !strings.Contains(err.Error(), "not newer than block") {
+		t.Fatalf("a block the owner has already cleared: %v", err)
+	}
+	w.n++
+	final, _ = w.tokenState(w.usdc, 9, map[[20]byte]*big.Int{w.gen1: wei("1")})
 	if err := root(final); err != nil {
-		t.Fatalf("custody check back on: %v", err)
+		t.Fatalf("custody check back on, a newer block: %v", err)
 	}
 }
 

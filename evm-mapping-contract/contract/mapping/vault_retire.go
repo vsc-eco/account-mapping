@@ -27,6 +27,12 @@ import (
 
 // ReconcileRetiringVaults applies at most one transition per generation.
 func ReconcileRetiringVaults(chainId uint64) (string, error) {
+	return ReconcileRetiringVaultsHold(chainId, false)
+}
+
+// ReconcileRetiringVaultsHold is ReconcileRetiringVaults; holdPurge leaves out the
+// purge, for a caller that knows of a deposit still to be credited.
+func ReconcileRetiringVaultsHold(chainId uint64, holdPurge bool) (string, error) {
 	height := L1Height()
 	if height == 0 {
 		return "", ce.NewContractError(ce.ErrStateAccess, "retireVault: no L1 header height")
@@ -52,7 +58,7 @@ func ReconcileRetiringVaults(chainId uint64) (string, error) {
 			if genFunded(v.Generation) {
 				v.Status = VaultStatusDraining
 				toDraining = append(toDraining, g)
-			} else if v.InactiveHeight != 0 && height >= v.InactiveHeight && height-v.InactiveHeight >= grace+constants.VaultPurgeMapWindowL1Blocks(chainId) &&
+			} else if !holdPurge && v.InactiveHeight != 0 && height >= v.InactiveHeight && height-v.InactiveHeight >= grace+constants.VaultPurgeMapWindowL1Blocks(chainId) &&
 				!openSweepPays(v) { // SWEEP-INFLIGHT-PURGE: an older sweep to it is still open
 				v.Status = VaultStatusPurged
 				toPurged = append(toPurged, g)
@@ -79,7 +85,8 @@ func ReconcileRetiringVaults(chainId uint64) (string, error) {
 // openSweepPays reports whether an open sweep pays generation v's address: an
 // older generation's sweep built while v was active. Until it settles, v must not
 // purge; once it does, confirmSweep books what it brought to v and v drains again.
-func openSweepPays(v *Vault) bool {
+// With from, only that generation's own sweeps count.
+func openSweepPays(v *Vault, from ...uint32) bool {
 	addr, ok := GenAddress(v)
 	if !ok {
 		return false
@@ -90,7 +97,7 @@ func openSweepPays(v *Vault) bool {
 			continue
 		}
 		var r SweepRecord
-		if json.Unmarshal([]byte(*s), &r) != nil {
+		if json.Unmarshal([]byte(*s), &r) != nil || len(from) > 0 && r.Gen != from[0] {
 			continue
 		}
 		if to, err := crypto.HexToAddress(r.To); err == nil && to == addr {
@@ -121,7 +128,11 @@ func inactiveAnchor(prev, height, grace uint32) uint32 {
 // book is at most one ETH sweep's gas at the current price. The ETH stays at
 // the old address; its book goes to 0 and the gas reserve bears it (BTC: the
 // reserve covers a write-off). Owner or vault operator; pause-gated.
-func HandleWriteOffDust() (string, error) {
+// The owner may write off more once the generation's ETH has been swept, or a
+// report for it is proven: what is still booked then is not at the address, and without this the generation stays
+// funded and no new key can ever be made. The reserve pays, so the owner tops it
+// up first and no holder loses.
+func HandleWriteOffDust(ownerGen *uint32) (string, error) {
 	vaults, _, _, err := LoadVaultState()
 	if err != nil {
 		return "", err
@@ -147,7 +158,8 @@ func HandleWriteOffDust() (string, error) {
 			tokens = tokens || VaultBook(v.Generation, sym).Sign() > 0
 		}
 		dust := VaultBook(v.Generation, constants.NativeAsset)
-		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 {
+		_, swept := ethSweptProofBlock(v.Generation)
+		if tokens || dust.Sign() == 0 || dust.Cmp(cost) > 0 && !((swept || theftProvenNonce(v.Generation) > 0) && ownerGen != nil && *ownerGen == v.Generation) {
 			continue
 		}
 		if getGasReserve().Cmp(dust) < 0 {
@@ -183,11 +195,11 @@ func HandleRetryTokenSweep(gen uint32, symbol string) (string, error) {
 
 // HandleWriteOffToken writes off a token a superseded generation can no longer
 // transfer: its sweep reverted MaxSweepReverts times (for example a token that
-// blocklisted the address). Owner only. The tokens stay at the old address and
+// blocklisted the address), or a report for it is proven. Owner only. The tokens stay at the old address and
 // the custody drops by the book: the shortfall against what users hold is a
 // loss the owner has to cover, and the log says so.
 func HandleWriteOffToken(gen uint32, symbol string) (string, error) {
-	if sweepReverts(gen, symbol) < MaxSweepReverts {
+	if sweepReverts(gen, symbol) < MaxSweepReverts && theftProvenNonce(gen) == 0 {
 		return "", ce.NewContractError(ce.ErrIntent, "token "+symbol+" has not reverted "+strconv.Itoa(MaxSweepReverts)+" times for this generation")
 	}
 	if hasOpenSweep(gen) {

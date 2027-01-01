@@ -431,11 +431,6 @@ func QueueLen() uint64 {
 	return t - h
 }
 
-// HasQueuedOrPendingWithdrawal reports any withdrawal in flight or queued.
-func HasQueuedOrPendingWithdrawal() bool {
-	return HasPendingWithdrawal() || QueueLen() > 0
-}
-
 func queueKey(seq uint64) string {
 	return constants.WithdrawQueuePrefix + strconv.FormatUint(seq, 10)
 }

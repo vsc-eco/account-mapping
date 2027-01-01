@@ -185,8 +185,9 @@ const ETHGasLimitKey = "egl"
 // which the operator buys from the Prover Network. ProofFeePrefix + asset holds
 // that asset's fee in its smallest unit (unset: no fee), set by the owner
 // (setProofFee, operational timelock) since the contract cannot read the PROVE
-// price. A withdrawal pays it on top of its debit (a deposit pays nothing since
-// DEPOSIT-FREE-1); it goes to ProofFeeRecipient as an ordinary Magi balance.
+// price. A withdrawal pays it on top of its debit and a deposit out of its
+// credit (DEPOSIT-PROOFFEE-1; to_reserve top-ups pay nothing); it goes to
+// ProofFeeRecipient as an ordinary Magi balance.
 const ProofFeePrefix = "pf-"
 
 // EVM-FEE-1: a mined withdrawal whose real gas cost waits for
@@ -337,6 +338,10 @@ const MaxDrainScan uint64 = 32
 // MaxQueueWalk bounds the queue slots one call reads, removed ones included
 // (advanceQueueHead, the drain scan).
 const MaxQueueWalk uint64 = 64
+
+// DrainTurnBlocks: in a queue longer than MaxQueueWalk slots, how long (Hive
+// blocks, 3 min) drains read one part of it before the next turn.
+const DrainTurnBlocks uint64 = 60
 
 // DefaultETHFeeCapFloorGwei is the smallest default fee authorization an ETH
 // unmap reserves when the caller sets no max_fee: its gas limit at 20 gwei
@@ -490,6 +495,9 @@ const TheftEvidencePrefix = "the" + DirPathDelimiter
 const TheftEvidenceListKey = "thel"
 const TheftAckPrefix = "tha" + DirPathDelimiter
 const TheftSubPrefix = "ths" + DirPathDelimiter
+
+// TheftCodePrefix+<gen> = the hash of the code reported at its address.
+const TheftCodePrefix = "thc" + DirPathDelimiter
 const TheftSubListKey = "thsl"
 
 // C2 custody proof (the THORChain solvency check for the EVM bridge's ETH):
@@ -510,6 +518,9 @@ const (
 	CustodyProofKey         = "cp"
 	CreditedDepositBlockKey = "mdb"
 	CustodyCheckOffKey      = "sio"
+	// CustodyResumedKey: the newest stored L1 block when the owner last switched
+	// the check on; a proof at or below it is not judged.
+	CustodyResumedKey = "sir"
 )
 
 // Per-asset custody (C2 for ERC-20s, token_custody.go):
@@ -597,12 +608,12 @@ const MaxPayoutGasLimit uint64 = 300_000
 // to the same address, its gas paid by the reserve, at most MaxPayoutAttempts
 // sends in all (THORChain LackSigning reschedules up to MaxOutboundAttempts,
 // then swaps back). A held return's swap back keeps the swap's own floor for
-// PayoutFloorFor seconds, then drops 5% a day (nothing waits forever).
+// PayoutFloorFor seconds, then drops 5% a day, down to half of it.
 const (
 	MaxPayoutAttempts = 3
 	PayoutFloorFor    = 24 * 60 * 60
 	// PayoutFloorDays: after the first day the floor drops by 1/PayoutFloorDays
-	// (5%) a day, so after PayoutFloorDays more days it is gone.
+	// (5%) a day, for half of PayoutFloorDays.
 	PayoutFloorDays = 20
 )
 

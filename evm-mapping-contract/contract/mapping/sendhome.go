@@ -17,8 +17,8 @@ import (
 // default (a deposit with no usable instruction, an ERC-20 deposit, a deposit
 // swap that did not run, a contract's withdrawal for a user that came back) are
 // recorded as refundable. That account has no RC unless it holds HBD, so its
-// owner may be unable to move them. sendHome, which anyone may call and pay the
-// RC for, returns them to the address itself on Ethereum. The destination is the
+// owner may be unable to move them. sendHome, which the bridge's bot (or the
+// address itself) calls, returns them to the address on Ethereum. The destination is the
 // address and the amount is capped at what was recorded, so it moves nobody's
 // funds anywhere else. A CEX withdrawal (no calldata) goes back to the address it
 // came from, as a refund goes back to the sender on THORChain.
@@ -273,6 +273,9 @@ func holdOwedHome(account, asset string, amount *big.Int) {
 // to the account that paid it (a Magi sender's own withdrawal), and marked
 // refundable when it was to the account's own address.
 func creditWithdrawalRefund(from, to, account, asset string, amount *big.Int, reverted bool) {
+	// One address is one owed record and one place in the bot's list, however
+	// the caller spelled it; sendHome looks under the canonical spelling.
+	account = crypto.CanonicalIdentity(account)
 	evm := strings.HasPrefix(account, evmDIDPrefix)
 	// SENDHOME-REFUNDABLE-STRANGER-1: a refundable balance can be sent home by
 	// anyone (sendHome, so a CEX's refund does not need the CEX), at the
@@ -353,14 +356,13 @@ func HandleSendHome(input string, vaultAddress [20]byte, chainId uint64) (string
 		asset = constants.NativeAsset
 	}
 	account := crypto.AddressToDID(addr)
+	// Only the bridge's bot (a registered relayer) or the address itself sends a
+	// refund: the caller picks the moment, and with it the gas price, and an owed
+	// one's gas_limit; the refund pays both.
+	if c := sdk.GetEnv().Caller.String(); !IsWhitelistedRelayer(c) && !crypto.SameIdentity(c, account) {
+		return "", ce.NewContractError(ce.ErrNoPermission, "a refund is sent by the bridge's bot or by its address")
+	}
 	if params.Get("owed") == "1" {
-		// Only the bridge's bot (a registered relayer) or the address itself
-		// sends an owed refund: the caller picks its gas_limit, which the refund
-		// pays, so a stranger must not (burning it, or a limit too low for a
-		// contract wallet to accept it).
-		if c := sdk.GetEnv().Caller.String(); !IsWhitelistedRelayer(c) && !crypto.SameIdentity(c, account) {
-			return "", ce.NewContractError(ce.ErrNoPermission, "an owed refund is sent by the bridge's bot or by its address")
-		}
 		// gas_limit (ETH): what the address needs to receive (a contract wallet
 		// needs more than a transfer); at most MaxPayoutGasLimit (unmapETH).
 		var gasLimit uint64
@@ -435,7 +437,18 @@ func sendOwedHome(account string, addr [20]byte, asset string, gasLimit uint64, 
 	if GetBalance(constants.OwedHomeHoldAccount, asset).Cmp(owed) < 0 {
 		return "", ce.NewContractError(ce.ErrStateAccess, "the owed-home hold does not cover "+account)
 	}
-	send := new(big.Int).Sub(owed, ProofFee(asset))
+	// More than the per-block withdrawal cap can never go at once: one cap's
+	// worth goes now, the rest stays owed.
+	part := owed
+	info, _ := TokenBySymbol(asset)
+	decimals := uint8(18)
+	if info != nil {
+		decimals = info.Decimals
+	}
+	if limit := maxWithdrawPerBlock(asset, decimals); limit.Sign() > 0 && part.Cmp(limit) > 0 {
+		part = limit
+	}
+	send := new(big.Int).Sub(part, ProofFee(asset))
 	to := crypto.AddressToHex(addr)
 	var out string
 	var err error
@@ -457,7 +470,7 @@ func sendOwedHome(account string, addr [20]byte, asset string, gasLimit uint64, 
 	if strings.HasPrefix(out, "queued:") {
 		return "", ce.NewContractError(ce.ErrIntent, "the bridge cannot send it now; it stays held and is sent later")
 	}
-	setOwedHome(account, asset, new(big.Int))
-	sdk.Log("sendhome|t=" + to + "|a=" + asset + "|d=" + owed.String() + "|owed=1")
+	setOwedHome(account, asset, new(big.Int).Sub(owed, part))
+	sdk.Log("sendhome|t=" + to + "|a=" + asset + "|d=" + part.String() + "|owed=1")
 	return out, nil
 }

@@ -81,31 +81,50 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 	if v == nil {
 		return "", ce.NewContractError(ce.ErrInput, "reportUnauthorizedSpend: no generation "+strconv.FormatUint(uint64(p.Gen), 10))
 	}
+	// A generation is purged only when it is empty, no open sweep pays it and its
+	// deposit window is over: its key can no longer take anything of the bridge's,
+	// so it does not halt the bridge. Nor
+	// does an empty, replaced one again that a report names (it takes no deposits).
+	if v.Status == VaultStatusPurged || isSupersededStatus(v.Status) && theftProvenNonce(v.Generation) > 0 && !genFunded(v.Generation) {
+		return "", ce.NewContractError(ce.ErrIntent, "reportUnauthorizedSpend: generation "+
+			strconv.FormatUint(uint64(p.Gen), 10)+" is replaced and holds nothing of the bridge's")
+	}
 	addr, ok := GenAddress(v)
 	if !ok {
 		return "", ce.NewContractError(ce.ErrInput, "reportUnauthorizedSpend: the generation has no key address")
 	}
-	nonce, _, err := ProvenAccount(p.Proof, addr)
+	nonce, _, code, err := provenAccountCode(p.Proof, addr)
 	if err != nil {
 		return "", err
 	}
 	auth := authorizedNonceCount(v)
-	if nonce <= auth {
+	// Code at the address is a delegation (EIP-7702) only its key can sign, and the
+	// bridge never does, so it is reported like an unauthorized transaction. That
+	// is evidence once per vault: an old proof, or another code, says nothing new.
+	seen := sdk.StateGetObject(constants.TheftCodePrefix + strconv.FormatUint(uint64(p.Gen), 10))
+	newCode := code != "" && seen == nil
+	if nonce <= auth && !newCode {
 		return "", ce.NewContractError(ce.ErrIntent, "no unauthorized spend: proven nonce "+
 			strconv.FormatUint(nonce, 10)+" <= authorized "+strconv.FormatUint(auth, 10))
 	}
 	// THEFT-CLEAR-REARM-1: a theft the owner already cleared stays provable for
 	// good (L1 nonces never go back). Only a nonce above the acknowledged level
 	// is new evidence.
-	if acked, ok := theftAckedNonce(p.Gen); ok && nonce <= acked {
+	if acked, ok := theftAckedNonce(p.Gen); ok && nonce <= acked && !newCode {
 		return "", ce.NewContractError(ce.ErrIntent, "no new unauthorized spend: proven nonce "+
 			strconv.FormatUint(nonce, 10)+" <= the theft the owner acknowledged at "+strconv.FormatUint(acked, 10))
 	}
 	recordTheftEvidence(p.Gen, nonce)
+	if newCode {
+		sdk.StateSetObject(constants.TheftCodePrefix+strconv.FormatUint(uint64(p.Gen), 10), code)
+	}
 	sdk.StateSetObject(constants.TheftHaltKey, "1")
 	sdk.Log("security|evm-theft-halt|gen=" + strconv.FormatUint(uint64(p.Gen), 10) + "|addr=" + crypto.AddressToHex(addr) +
 		"|nonce=" + strconv.FormatUint(nonce, 10) + "|authorized=" + strconv.FormatUint(auth, 10) +
 		"|block=" + strconv.FormatUint(p.Proof.BlockHeight, 10))
+	if nonce <= auth {
+		return "theft halt set: generation " + strconv.FormatUint(uint64(p.Gen), 10) + " has code the bridge never authorized", nil
+	}
 	return "theft halt set: generation " + strconv.FormatUint(uint64(p.Gen), 10) + " sent " +
 		strconv.FormatUint(nonce-auth, 10) + " transaction(s) the bridge never authorized", nil
 }
@@ -123,6 +142,7 @@ func TheftHalted() bool {
 // from the same theft; a further theft (a higher nonce, another substitution)
 // still halts.
 func ClearTheftHalt() {
+	reported := ActiveVaultReported()
 	for _, g := range stateList(constants.TheftEvidenceListKey) {
 		if e, ok := stateUint(constants.TheftEvidencePrefix + g); ok {
 			if a, had := stateUint(constants.TheftAckPrefix + g); !had || e > a {
@@ -137,6 +157,33 @@ func ClearTheftHalt() {
 	}
 	sdk.StateDeleteObject(constants.TheftSubListKey)
 	sdk.StateDeleteObject(constants.TheftHaltKey)
+	// The vault in use keeps its mark after the clear, and nodes
+	// and bot let no sweep into it through until another key is active.
+	if _, _, gen, err := LoadVaultState(); reported && err == nil {
+		sdk.StateSetObject(constants.TheftEvidencePrefix+strconv.FormatUint(uint64(gen), 10), strconv.FormatUint(max(theftProvenNonce(gen), 1), 10))
+	}
+}
+
+// theftProvenNonce is the L1 nonce the newest theft report proved for
+// generation gen, cleared or not (0: none). All numbers below it are spent.
+func theftProvenNonce(gen uint32) uint64 {
+	n, _ := stateUint(constants.TheftEvidencePrefix + strconv.FormatUint(uint64(gen), 10))
+	acked, _ := theftAckedNonce(gen)
+	return max(n, acked)
+}
+
+// ActiveVaultReported reports whether a theft report names the vault in use: by its
+// nonce, cleared or not, or by a replaced transaction (the ids carry the address).
+// It has to be replaced, whatever an old vault still holds.
+func ActiveVaultReported() bool {
+	vaults, _, activeGen, err := LoadVaultState()
+	i := firstVaultWithStatus(vaults, VaultStatusActive)
+	if err != nil || i < 0 {
+		return false
+	}
+	addr, _ := GenAddress(&vaults[i])
+	return theftProvenNonce(activeGen) > 0 ||
+		strings.Contains(strings.Join(stateList(constants.TheftSubListKey), ","), crypto.AddressToHex(addr))
 }
 
 // theftAckedNonce is the nonce up to which the owner acknowledged generation
@@ -193,16 +240,20 @@ func stateListAdd(key, item string) {
 // the report cannot be forged without the vault key. Like
 // reportUnauthorizedSpend it moves no funds, is permissionless and is not
 // pause-gated; clearing it is the owner's clearTheftHalt.
-func haltForSubstitutedSpend(kind string, nonce uint64, addr [20]byte, block uint64, why string) {
+//
+// It reports true once the owner has cleared this exact substitution: the number
+// is spent, so the caller closes what waited at it.
+func haltForSubstitutedSpend(kind string, nonce uint64, addr [20]byte, block uint64, why string) bool {
 	id := kind + constants.DirPathDelimiter + crypto.AddressToHex(addr) + constants.DirPathDelimiter + strconv.FormatUint(nonce, 10)
 	// THEFT-CLEAR-REARM-1: the owner cleared this exact substitution already.
 	if s := sdk.StateGetObject(constants.TheftSubPrefix + id); s != nil && *s == "a" {
 		sdk.Log("security|evm-theft-halt|substituted-" + kind + "|acknowledged|addr=" + crypto.AddressToHex(addr) +
 			"|nonce=" + strconv.FormatUint(nonce, 10) + "|block=" + strconv.FormatUint(block, 10))
-		return
+		return true
 	}
 	stateListAdd(constants.TheftSubListKey, id)
 	sdk.StateSetObject(constants.TheftHaltKey, "1")
 	sdk.Log("security|evm-theft-halt|substituted-" + kind + "|addr=" + crypto.AddressToHex(addr) +
 		"|nonce=" + strconv.FormatUint(nonce, 10) + "|block=" + strconv.FormatUint(block, 10) + "|why=" + why)
+	return false
 }

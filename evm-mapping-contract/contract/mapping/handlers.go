@@ -69,6 +69,11 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 	if isPaused() {
 		return ce.NewContractError(ce.ErrIntent, "contract is paused")
 	}
+	// A swap runs inside this call. A posting key, or contracts in between (the call
+	// depth), made it fail and turned it into a refund.
+	if env := sdk.GetEnv(); env.Caller.String() != env.Sender.Address.String() || checkAuth(env) != nil {
+		return ce.NewContractError(ce.ErrNoPermission, "map is called directly, with the caller's active key")
+	}
 	targets := newDepositTargets(vaultAddress)
 	if len(targets.gens) == 0 {
 		return ce.NewContractError(ce.ErrInitialization, "vault address not configured")
@@ -95,8 +100,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		if err != nil {
 			return err
 		}
-		if targets.ownAddress(sender) {
-			return errOwnTransfer
+		if err := targets.refuse(sender); err != nil {
+			return err
 		}
 
 		amount := new(big.Int).SetBytes(amountBytes)
@@ -126,11 +131,11 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 			return nil
 		}
 
-		// DEPOSIT-FREE-1: a deposit is credited in full, as on the BTC bridge
-		// (no deposit fee; its fee reserve is funded by explicit top-ups) and
-		// THORChain (fees on outbound only). The gas reserve is funded by
-		// to_reserve deposits; the proving fee is charged on withdrawals.
-		credit := amount
+		// DEPOSIT-PROOFFEE-1: the deposit's proof is paid out of it, before
+		// routing, so the credit, a swap or the owed-home hold all work on the
+		// net amount. Supply below keeps the gross amount (the fee is a Magi
+		// balance). No gas-reserve tax: to_reserve top-ups fund the reserve.
+		credit := takeDepositProofFee("eth", amount)
 
 		// MAP-CEI-1: lock the observed slot before routeDeposit calls the DEX
 		// router, so a contract on the router's path that calls map again with
@@ -174,8 +179,8 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		if err != nil {
 			return err
 		}
-		if targets.ownAddress(sender) {
-			return errOwnTransfer
+		if err := targets.refuse(sender); err != nil {
+			return err
 		}
 
 		amount := new(big.Int).SetBytes(amountBytes)
@@ -195,9 +200,12 @@ func handleMap(params *MapParams, vaultAddress [20]byte, chainId uint64) error {
 		// transfer (a CEX withdrawal looks like this) is credited to nobody: it
 		// is held and owed home, and the bot's keeper sends it back to the
 		// address on Ethereum.
+		// DEPOSIT-PROOFFEE-1: the deposit's proof is paid out of it; the hold
+		// is the net amount (its send home pays the withdrawal fee again).
 		owedTo := crypto.AddressToDID(sender)
-		holdOwedHome(owedTo, tokenInfo.Symbol, amount)
-		logDepositRefund(owedTo, sender, amount, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex), "noinstr")
+		net := takeDepositProofFee(tokenInfo.Symbol, amount)
+		holdOwedHome(owedTo, tokenInfo.Symbol, net)
+		logDepositRefund(owedTo, sender, net, tokenInfo.Symbol, req.BlockHeight, uint64(req.TxIndex), "noinstr")
 		TrackDeposit(tokenInfo.Symbol, amount, new(big.Int))
 		targets.book(tokenInfo.Symbol, amount)
 		// CRIT #8 / W4 Cluster A + CRIT #14 logIndex: lock observed slot
@@ -817,7 +825,7 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	if parsedTx.Nonce != ps.Nonce {
 		return ce.NewContractError(ce.ErrTransaction, "tx nonce does not match pending spend")
 	}
-	if parsedTx.ChainId != chainId {
+	if parsedTx.ChainId != chainId && parsedTx.ChainId != 0 { // 0: signed for any chain, so for this one too
 		return ce.NewContractError(ce.ErrTransaction, "tx chain id does not match contract chain id")
 	}
 
@@ -854,14 +862,18 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	if ps.Rolled && parsedTx.To == snapshottedVault && new(big.Int).SetBytes(parsedTx.Value).Sign() == 0 {
 		// EVM-THEFT-FEE-SUBSTITUTION-BLIND-1: the roll too must stay within the
 		// gas terms the bridge signed; a copy that burns more is a theft.
-		if mismatch := gasSubstitution(ps, parsedTx); mismatch != nil {
-			haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error())
+		// Once the owner has cleared it the value goes back all the same (this
+		// transaction paid nobody), the gas does not.
+		mismatch := gasSubstitution(ps, parsedTx)
+		if mismatch != nil && !haltForSubstitutedSpend("roll", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error()) {
 			return nil
 		}
 		if isPaused() {
 			return errRefundWhilePaused
 		}
-		settleRollGas(ps, parsedTx, header.BaseFeePerGas)
+		if mismatch == nil {
+			settleRollGas(ps, parsedTx, header.BaseFeePerGas)
+		}
 		refundDroppedWithdrawal(ps, chainId)
 		DeletePendingSpend(confirmedNonce)
 		SetConfirmedNonce(confirmedNonce + 1)
@@ -881,9 +893,12 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	// authorized into an authorized nonce slot: a theft the count-based
 	// reportUnauthorizedSpend cannot see (the nonce count matches). It used to
 	// be refused here and left at that. Set the theft halt instead (the call
-	// must succeed for the flag to persist); the spend stays open.
+	// must succeed for the flag to persist); the spend stays open until the owner
+	// has cleared it.
 	if mismatch := withdrawalContentMismatch(ps, parsedTx, psTo); mismatch != nil {
-		haltForSubstitutedSpend("withdrawal", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error())
+		if haltForSubstitutedSpend("withdrawal", confirmedNonce, snapshottedVault, req.BlockHeight, mismatch.Error()) {
+			closeSubstitutedSpend(ps)
+		}
 		return nil
 	}
 
@@ -927,11 +942,11 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	price := effectiveGasPrice(parsedTx, header.BaseFeePerGas)
 	if paid && ps.Asset != constants.NativeAsset {
 		// A36: a token that returns false instead of reverting leaves status 1
-		// with nothing moved. Paid only with its Transfer of the amount from the
-		// vault to the recipient.
+		// with nothing moved. Paid only with its Transfer from the vault to
+		// the recipient.
 		tokenAddr, _ := crypto.HexToAddress(ps.TokenAddress)
 		logs, _ := parseReceiptLogs(receiptBytes) // unparsable: no logs, not paid
-		paid = receiptHasTransfer(logs, tokenAddr, snapshottedVault, psTo, ps.Amount)
+		paid = receiptHasTransfer(logs, tokenAddr, snapshottedVault, psTo)
 	}
 
 	if paid {
@@ -964,6 +979,18 @@ func HandleConfirmSpend(req *ConfirmSpendRequest, chainId uint64) error {
 	finishWithdrawalGas(&settled, userGas, tokenGasFee, cumulative, price, req.BlockHeight, req.TxIndex)
 
 	return nil
+}
+
+// closeSubstitutedSpend closes a withdrawal whose number another transaction
+// spent on L1: it can never be mined, and while it is open every later
+// withdrawal and the next key change wait. Nothing is credited, because the
+// substitute may have paid the receiver. The log names what the owner has to
+// look at.
+func closeSubstitutedSpend(ps *PendingSpend) {
+	DeletePendingSpend(ps.Nonce)
+	SetConfirmedNonce(ps.Nonce + 1)
+	sdk.Log("security|evm-theft-unpaid|nonce=" + strconv.FormatUint(ps.Nonce, 10) + "|from=" + ps.From + "|to=" + ps.To +
+		"|a=" + ps.Asset + "|v=" + ps.Amount.String())
 }
 
 func HandleTransfer(params *TransferParams) error {
@@ -1619,7 +1646,7 @@ func getTokenInfo(chainId uint64, addr [20]byte) *TokenInfo {
 // token. And a registered token's symbol cannot change: its balances and
 // supply sit under the old symbol, which unmapERC20 and unmapFrom (RV-1) would
 // no longer accept for that token. Re-registering a token under its own
-// symbol (to change decimals or min_withdrawal) is allowed.
+// symbol (to change min_withdrawal, or decimals while nobody holds it) is allowed.
 func RegisterToken(chainId uint64, addr [20]byte, symbol string, decimals uint8, minWithdrawal int64) error {
 	return RegisterTokenFull(chainId, addr, symbol, decimals, minWithdrawal, 0, 0)
 }
@@ -1632,6 +1659,11 @@ func RegisterTokenFull(chainId uint64, addr [20]byte, symbol string, decimals ui
 	cur := getTokenInfo(chainId, addr)
 	if cur != nil && cur.Symbol != symbol {
 		return errors.New("token is registered as " + cur.Symbol + ": its symbol cannot change")
+	}
+	// The default cap per block is in whole tokens: other decimals (or a call that
+	// leaves them out) lift it by powers of ten, or refuse every withdrawal.
+	if cur != nil && cur.Decimals != decimals && GetSupply(symbol).Active.Sign() > 0 {
+		return errors.New("token has " + strconv.Itoa(int(cur.Decimals)) + " decimals: they cannot change while anybody holds it")
 	}
 	if owner := sdk.StateGetObject(constants.TokenSymbolPrefix + symbol); owner != nil && *owner != ref {
 		return errors.New("symbol " + symbol + " belongs to token " + *owner)
@@ -2283,6 +2315,19 @@ func HandleClearNonce(chainId uint64, proof L1ProofOfDrop) error {
 	ps := GetPendingSpend(confirmedNonce)
 	if ps == nil {
 		return ce.NewContractError(ce.ErrTransaction, "no pending nonce to clear", "clearNonce")
+	}
+	// A number can be used up on Ethereum without a
+	// transaction of the vault's: no receipt proves this payment's end then, and the
+	// later ones wait. A cleared theft report above its number shows it is spent. The
+	// proposal names the number: the head may have moved on since.
+	if proof.Type == L1ProofTypeTheftCleared {
+		if g, ok := SpendGen(ps); ok {
+			if acked, _ := theftAckedNonce(g.Generation); acked > ps.Nonce && proof.TxNonce == ps.Nonce {
+				closeSubstitutedSpend(ps)
+				return nil
+			}
+		}
+		return ce.NewContractError(ce.ErrTransaction, "no cleared theft report shows that this number is spent", "clearNonce")
 	}
 	// L1-proof-of-drop gate: clearNonce previously had no proof anchor at
 	// all. Verify the proof binds the cleared nonce to a reverted-receipt

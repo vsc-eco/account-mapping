@@ -85,13 +85,14 @@ func TestA04_PausedRefundsWait(t *testing.T) {
 
 // A36: an ERC-20 withdrawal is paid only with its Transfer log; a token that
 // returns false (status 1, nothing moved) is refunded, and a Transfer of
-// another amount or to another recipient is not taken as payment.
+// nothing or to another recipient is not taken as payment. A token that keeps a
+// fee logs less than the amount, and did pay.
 func TestA36_TokenWithdrawalNeedsItsTransfer(t *testing.T) {
 	defer sdk.ResetStubState()
 	for name, log := range map[string]func(w *rollWorld, token, to [20]byte, amt *big.Int) [][]byte{
 		"no log": func(*rollWorld, [20]byte, [20]byte, *big.Int) [][]byte { return nil },
-		"another amount": func(w *rollWorld, token, to [20]byte, amt *big.Int) [][]byte {
-			return [][]byte{rp7Log(token, word32(new(big.Int).Sub(amt, big.NewInt(1))), TransferEventSig[:], addrTopic(w.vault), addrTopic(to))}
+		"nothing moved": func(w *rollWorld, token, to [20]byte, amt *big.Int) [][]byte {
+			return [][]byte{rp7Log(token, word32(new(big.Int)), TransferEventSig[:], addrTopic(w.vault), addrTopic(to))}
 		},
 		"another recipient": func(w *rollWorld, token, _ [20]byte, amt *big.Int) [][]byte {
 			return [][]byte{rp7Log(token, word32(amt), TransferEventSig[:], addrTopic(w.vault), addrTopic([20]byte{0xee}))}
@@ -110,12 +111,14 @@ func TestA36_TokenWithdrawalNeedsItsTransfer(t *testing.T) {
 			t.Errorf("%s: withdrawer holds %s (want the %s refunded), n=%d", name, GetBalance("hive:alice", "usdc"), amt, GetConfirmedNonce())
 		}
 	}
-	// With its Transfer it settles, nothing refunded.
-	w, token, to, amt := erc20RollWorld(t)
-	req := w.mine(101, GetPendingSpend(0).UnsignedTxHex, 1, rp7Log(token, word32(amt), TransferEventSig[:], addrTopic(w.vault), addrTopic(to)))
-	req.IntentAsset, req.IntentAmount = "usdc", amt.String()
-	if err := HandleConfirmSpend(req, 1); err != nil || GetBalance("hive:alice", "usdc").Sign() != 0 || GetConfirmedNonce() != 1 {
-		t.Fatalf("paid withdrawal: %v, balance %s n=%d", err, GetBalance("hive:alice", "usdc"), GetConfirmedNonce())
+	// With its Transfer, whole or less a fee, it settles, nothing refunded.
+	for _, kept := range []int64{0, 25_000} {
+		w, token, to, amt := erc20RollWorld(t)
+		req := w.mine(101, GetPendingSpend(0).UnsignedTxHex, 1, rp7Log(token, word32(new(big.Int).Sub(amt, big.NewInt(kept))), TransferEventSig[:], addrTopic(w.vault), addrTopic(to)))
+		req.IntentAsset, req.IntentAmount = "usdc", amt.String()
+		if err := HandleConfirmSpend(req, 1); err != nil || GetBalance("hive:alice", "usdc").Sign() != 0 || GetConfirmedNonce() != 1 {
+			t.Fatalf("paid withdrawal, the token kept %d: %v, balance %s n=%d", kept, err, GetBalance("hive:alice", "usdc"), GetConfirmedNonce())
+		}
 	}
 }
 

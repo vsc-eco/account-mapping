@@ -12,8 +12,18 @@ import (
 
 // The proving fee: a withdrawal pays it on top of its debit, to hive:altera.app
 // as an ordinary Magi balance. Supply does not move (the recipient's balance is
-// user supply), and an unset fee charges nothing. Deposits pay nothing
-// (DEPOSIT-FREE-1, deposit_free_test.go).
+// user supply), and an unset fee charges nothing. A deposit pays it out of its
+// credit (DEPOSIT-PROOFFEE-1, deposit_prooffee_test.go).
+
+// hasLog reports whether a Log line equal to want was written.
+func hasLog(want string) bool {
+	for _, l := range sdk.TestLogs() {
+		if l == want {
+			return true
+		}
+	}
+	return false
+}
 
 func feeBalance(asset string) *big.Int { return GetBalance(constants.ProofFeeRecipient, asset) }
 
@@ -28,9 +38,10 @@ func TestPROOFFEE_UnsetChargesNothing(t *testing.T) {
 	}
 }
 
-// MagiDeposit, ETH and token: with a proving fee set the recipient still gets
-// the whole deposit (DEPOSIT-FREE-1); the fee is a withdrawal charge only.
-func TestPROOFFEE_ContractDepositsPayNoFee(t *testing.T) {
+// MagiDeposit, ETH and token: with a proving fee set the recipient gets the
+// deposit less the fee, which goes to the fee recipient (DEPOSIT-PROOFFEE-1).
+// Supply keeps the gross amount: the fee is an ordinary Magi balance.
+func TestPROOFFEE_ContractDepositsPayTheFee(t *testing.T) {
 	w := newRP7World(t)
 	SetProofFee("eth", big.NewInt(1e14))
 	SetProofFee("USDC", big.NewInt(100_000))
@@ -39,8 +50,11 @@ func TestPROOFFEE_ContractDepositsPayNoFee(t *testing.T) {
 	if err := mapContract(n, nodes, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := GetBalance("hive:bob", "eth"); got.Cmp(big.NewInt(1e18)) != 0 || feeBalance("eth").Sign() != 0 {
-		t.Fatalf("ETH: hive:bob %s, fee account %s; want 1 ETH and nothing", got, feeBalance("eth"))
+	if got := GetBalance("hive:bob", "eth"); got.Cmp(big.NewInt(1e18-1e14)) != 0 || feeBalance("eth").Cmp(big.NewInt(1e14)) != 0 {
+		t.Fatalf("ETH: hive:bob %s, fee account %s; want 1 ETH less 1e14, and 1e14", got, feeBalance("eth"))
+	}
+	if !hasLog("prooffee|deposit|a=eth|s=100000000000000") {
+		t.Fatalf("no prooffee|deposit log for the ETH deposit: %v", sdk.TestLogs())
 	}
 	if s := GetSupply("eth"); s.User.Cmp(big.NewInt(1e18)) != 0 || s.Active.Cmp(big.NewInt(1e18)) != 0 {
 		t.Fatalf("ETH supply %+v, want 1 ETH user and active", s)
@@ -52,17 +66,21 @@ func TestPROOFFEE_ContractDepositsPayNoFee(t *testing.T) {
 	if err := mapContract(n, nodes, 1); err != nil {
 		t.Fatal(err)
 	}
-	if got := GetBalance("hive:bob", "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 || feeBalance("USDC").Sign() != 0 {
-		t.Fatalf("USDC: hive:bob %s, fee account %s; want 3000000 and nothing", got, feeBalance("USDC"))
+	if got := GetBalance("hive:bob", "USDC"); got.Cmp(big.NewInt(2_900_000)) != 0 || feeBalance("USDC").Cmp(big.NewInt(100_000)) != 0 {
+		t.Fatalf("USDC: hive:bob %s, fee account %s; want 2900000 and 100000", got, feeBalance("USDC"))
+	}
+	if !hasLog("prooffee|deposit|a=USDC|s=100000") {
+		t.Fatalf("no prooffee|deposit log for the USDC deposit: %v", sdk.TestLogs())
 	}
 	if s := GetSupply("USDC"); s.User.Cmp(big.NewInt(3_000_000)) != 0 || s.Active.Cmp(big.NewInt(3_000_000)) != 0 {
 		t.Fatalf("USDC supply %+v, want 3000000 user and active", s)
 	}
 }
 
-// EXPLICIT-1: a plain token transfer is owed home in full; the deposit itself
-// still pays no fee (the refund pays its proving fee when it is sent).
-func TestPROOFFEE_ERC20DepositPaysNoFee(t *testing.T) {
+// EXPLICIT-1: a plain token transfer is owed home less the proving fee of its
+// deposit proof; the refund pays its own withdrawal fee again when it is sent
+// (two proofs, two fees).
+func TestPROOFFEE_ERC20DepositPaysTheFee(t *testing.T) {
 	w := newRP7World(t)
 	SetProofFee("USDC", big.NewInt(100_000))
 	n, _, nodes := w.mine(1, transferLog(rp7USDC, rp7User, rp7Vault, 3_000_000))
@@ -70,8 +88,11 @@ func TestPROOFFEE_ERC20DepositPaysNoFee(t *testing.T) {
 		t.Fatal(err)
 	}
 	did := crypto.AddressToDID(rp7User)
-	if got := getOwedHome(did, "USDC"); got.Cmp(big.NewInt(3_000_000)) != 0 || feeBalance("USDC").Sign() != 0 || GetBalance(did, "USDC").Sign() != 0 {
-		t.Fatalf("owed %s, fee account %s, sender balance %s; want 3000000, nothing, nothing", got, feeBalance("USDC"), GetBalance(did, "USDC"))
+	if got := getOwedHome(did, "USDC"); got.Cmp(big.NewInt(2_900_000)) != 0 || feeBalance("USDC").Cmp(big.NewInt(100_000)) != 0 || GetBalance(did, "USDC").Sign() != 0 {
+		t.Fatalf("owed %s, fee account %s, sender balance %s; want 2900000, 100000, nothing", got, feeBalance("USDC"), GetBalance(did, "USDC"))
+	}
+	if s := GetSupply("USDC"); s.User.Cmp(big.NewInt(3_000_000)) != 0 {
+		t.Fatalf("USDC supply %+v, want 3000000 user", s)
 	}
 }
 

@@ -207,6 +207,13 @@ func HandleUpdateTokenRate(p *UpdateTokenRateParams) (string, error) {
 	}
 	old := TokenGasRate(p.Symbol)
 	rate := stepRate(old, price)
+	// From the first proof on the fee has no upper bound (tokenGasFee), so that
+	// proof must confirm the owner's rate: walked down in steps, a mistyped one
+	// would overcharge every withdrawal on the way.
+	if feed.Block == 0 && rate.Cmp(price) != 0 {
+		return "", ce.NewContractError(ce.ErrIntent, "the "+p.Symbol+" rate "+old.String()+" is too far from the proven "+
+			price.String()+" to start from: remove the feed, set the rate, name the feed again")
+	}
 	feed.Block, feed.RootBlock, feed.Root = h, 0, [32]byte{}
 	putTokenRateFeed(p.Symbol, feed)
 	SetTokenGasRate(p.Symbol, rate)

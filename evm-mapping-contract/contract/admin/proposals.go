@@ -30,6 +30,7 @@ import (
 	ce "evm-mapping-contract/contract/contracterrors"
 	"evm-mapping-contract/sdk"
 	"strconv"
+	"strings"
 )
 
 // PendingProposal — VERBATIM from W1 §D-C-4 / W4 Step 1 (S-C-1 fix):
@@ -184,6 +185,27 @@ func emit(pp *PendingProposal, actor string) {
 	sdk.Log("admin_proposal " + string(jsonBytes))
 }
 
+// NamedOnce refuses JSON that names a field twice. Go reads "Contract_id" as
+// contract_id too and lets the last one win; here every field has one spelling and
+// one value, so what is reviewed is what runs. Without backslashes
+// every second piece between quotes is a string, and one before a colon is a field.
+func NamedOnce(raw string) error {
+	if strings.Contains(raw, `\`) {
+		return errors.New("payload must be free of backslashes")
+	}
+	seen := map[string]bool{}
+	parts := strings.Split(raw, `"`)
+	for i := 1; i < len(parts)-1; i += 2 {
+		if k := parts[i]; strings.HasPrefix(strings.TrimSpace(parts[i+1]), ":") {
+			if seen[k] || strings.ToLower(strings.ToUpper(k)) != k {
+				return errors.New("payload key " + strconv.Quote(k) + " must be in small letters and named once")
+			}
+			seen[k] = true
+		}
+	}
+	return nil
+}
+
 // Propose creates a new PendingProposal record. Caller MUST have already
 // passed checkOwner() — propose() does NOT re-check authority. Returns the
 // new proposalId on success. Payload is the canonical JSON marshaling of
@@ -191,6 +213,9 @@ func emit(pp *PendingProposal, actor string) {
 func Propose(action string, payload []byte, proposer string, blockHeight uint64) (uint64, error) {
 	timelock, err := TimelockFor(action)
 	if err != nil {
+		return 0, err
+	}
+	if err := NamedOnce(string(payload)); err != nil {
 		return 0, err
 	}
 	id := nextProposalId()

@@ -46,12 +46,13 @@ func TestWiring_ConfirmSweepBooksASupersededDestination(t *testing.T) {
 		t.Fatalf("sweep value %q", r.Versions[0].Value)
 	}
 	// A pending generation minted earlier is activated while the sweep is open
-	// (NN#3 gates only createKey): gen 1 is superseded.
+	// (NN#3 gates only createKey), with the owner's strand_sweep: gen 1 is
+	// superseded.
 	if _, _, err := MintNextGeneration(uint32(w.n)); err != nil {
 		t.Fatal(err)
 	}
 	sdk.StubSetTssKeyFor("primaryv2", "active,"+testPub3+",ecdsa,1,1")
-	if _, _, _, err := ActivatePendingGeneration(uint32(w.n)); err != nil {
+	if _, _, _, err := ActivatePendingGeneration(uint32(w.n), true); err != nil {
 		t.Fatal(err)
 	}
 	// Gen 1's own ETH sweep was proven at the current block; gen 0's sweep mines
