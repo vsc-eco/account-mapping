@@ -168,6 +168,10 @@ func HandleWriteOffDust(ownerGen *uint32) (string, error) {
 		deductGasReserve(dust)
 		TrackReserveSpend(dust)
 		setVaultBook(v.Generation, constants.NativeAsset, new(big.Int))
+		if dust.Cmp(cost) <= 0 {
+			// The reserve paid for it, so a small late deposit in it counts as swept.
+			noteSwept(v.Generation, constants.NativeAsset, lastBookedHeight(v.Generation))
+		}
 		g := strconv.FormatUint(uint64(v.Generation), 10)
 		sdk.Log("dustoff|g=" + g + "|a=eth|v=" + dust.String())
 		return "wrote off " + dust.String() + " wei of generation " + g, nil

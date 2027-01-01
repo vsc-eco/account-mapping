@@ -816,6 +816,7 @@ func HandleConfirmSweep(req *ConfirmSweepRequest, chainId uint64) error {
 			addVaultBook(r.Gen, constants.NativeAsset, new(big.Int).Neg(minBig(booked, VaultBook(r.Gen, constants.NativeAsset))))
 		}
 		bookSweepAtDestination(r, mined.Value, req.BlockHeight)
+		noteSweep(r)
 		sdk.Log("sweepok|g=" + strconv.FormatUint(uint64(r.Gen), 10) + "|n=" + strconv.FormatUint(r.Nonce, 10) + "|a=" + r.Asset + "|v=" + mined.Value)
 	} else {
 		if r.Kind == sweepKindToken {
