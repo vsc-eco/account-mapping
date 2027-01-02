@@ -57,7 +57,7 @@ func WithdrawNonceHolder() (uint32, bool) {
 // withdrawalNoncesHeld reports whether new withdrawals must wait because a
 // superseded generation's in-flight withdrawals still hold the nonces. Once
 // they have all settled it hands the nonces to the active generation (they
-// restart at 0 for its address) and reports false.
+// restart for its address: startNonces) and reports false.
 func withdrawalNoncesHeld() bool {
 	if _, held := WithdrawNonceHolder(); !held {
 		return false
@@ -68,6 +68,9 @@ func withdrawalNoncesHeld() bool {
 	sdk.StateDeleteObject(constants.NonceConfirmedKey)
 	sdk.StateDeleteObject(constants.NoncePendingKey)
 	sdk.StateDeleteObject(constants.WithdrawNonceHolderKey)
+	if v, ok := ActiveVault(); ok {
+		startNonces(v.Generation)
+	}
 	return false
 }
 
@@ -234,7 +237,7 @@ func DeletePendingSpend(nonce uint64) {
 }
 
 // BuildETHWithdrawalTx constructs an EIP-1559 transaction for native ETH
-// withdrawal at 21,000 gas (the vault's self-sends use it as is).
+// withdrawal at 21,000 gas.
 func BuildETHWithdrawalTx(chainId, nonce, gasTipCap, gasFeeCap uint64, to [20]byte, amount *big.Int) []byte {
 	return BuildETHWithdrawalTxGas(chainId, nonce, gasTipCap, gasFeeCap, to, amount, 0)
 }

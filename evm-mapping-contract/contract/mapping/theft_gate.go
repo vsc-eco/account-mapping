@@ -39,7 +39,7 @@ func authorizedNonceCount(v *Vault) uint64 {
 	switch {
 	case v.Status == VaultStatusActive:
 		if _, held := WithdrawNonceHolder(); held {
-			return 0 // a superseded generation still holds the withdrawal nonces
+			return firstNonce(v.Generation) // a superseded generation still holds the withdrawal nonces
 		}
 		return GetPendingNonce()
 	case isSupersededStatus(v.Status) || v.Status == VaultStatusPurged:
@@ -98,11 +98,12 @@ func HandleReportUnauthorizedSpend(p *ReportUnauthorizedSpendParams) (string, er
 		return "", err
 	}
 	auth := authorizedNonceCount(v)
-	// Code at the address is a delegation (EIP-7702) only its key can sign, and the
-	// bridge never does, so it is reported like an unauthorized transaction. That
+	// Code at the address is a delegation (EIP-7702) only its key can sign. The bridge
+	// has it sign for the vault's backup alone (vault_backup.go), so any other is
+	// reported like an unauthorized transaction. That
 	// is evidence once per vault: an old proof, or another code, says nothing new.
 	seen := sdk.StateGetObject(constants.TheftCodePrefix + strconv.FormatUint(uint64(p.Gen), 10))
-	newCode := code != "" && seen == nil
+	newCode := code != "" && seen == nil && !authorizedCode(p.Gen, code)
 	if nonce <= auth && !newCode {
 		return "", ce.NewContractError(ce.ErrIntent, "no unauthorized spend: proven nonce "+
 			strconv.FormatUint(nonce, 10)+" <= authorized "+strconv.FormatUint(auth, 10))

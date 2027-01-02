@@ -252,6 +252,12 @@ func ActivatePendingGeneration(height uint32, strandSweep ...bool) (uint32, uint
 			"cannot activate generation: its TSS key has not been reshared into a committee yet; the old generation keeps serving until it is (VR2-12)")
 	}
 
+	if !genesis {
+		if err := backupCheck(v.Generation); err != nil {
+			return 0, 0, false, ce.Prepend(err, "cannot activate generation")
+		}
+	}
+
 	oldIdx := firstVaultWithStatus(vaults, VaultStatusActive)
 	hadPredecessor := oldIdx >= 0
 	var retiredGen uint32
@@ -305,6 +311,9 @@ func ActivatePendingGeneration(height uint32, strandSweep ...bool) (uint32, uint
 			"invariant violation: expected exactly one active vault after activation")
 	}
 	SaveVaultState(vaults, nextGen, activeGen)
+	if _, held := WithdrawNonceHolder(); !held {
+		startNonces(activeGen)
+	}
 	// Derive and cache the new address now, in the owner's call: otherwise the
 	// first deposit or withdrawal to read it pays the derivation (~2k RC).
 	GenAddress(v)

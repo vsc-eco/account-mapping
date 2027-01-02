@@ -141,7 +141,7 @@ func HandleWriteOffDust(ownerGen *uint32) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, cost, err := safeGasFee(defaultETHGasLimit(), header.BaseFeePerGas, 2, sweepTipCap)
+	_, cost, err := safeGasFee(max(defaultETHGasLimit(), constants.MinETHSweepGas), header.BaseFeePerGas, 2, sweepTipCap)
 	if err != nil {
 		return "", err
 	}

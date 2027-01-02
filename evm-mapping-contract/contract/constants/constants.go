@@ -177,9 +177,13 @@ const MaxResignGasTip = uint64(16_000_000_000)
 // creates its recipient costs far more (eth_estimateGas on Sepolia: 207,391),
 // so at 21,000 it reverts and the fee is lost. An unmap may set gas_limit;
 // otherwise the owner-set default (ETHGasLimitKey, setETHGasLimit) applies,
-// else ETHTransferGas. Self-sends to the vault (drop/roll) stay at 21,000.
+// else ETHTransferGas. Self-sends to the vault (roll): rollGas.
 const MaxETHGasLimit uint64 = 1_000_000
 const ETHGasLimitKey = "egl"
+
+// MinETHSweepGas: a sweep pays the vault in use, and taking ETH costs an address with a
+// backup's code (VaultBackup.sol) a little more than a transfer. So does a roll there.
+const MinETHSweepGas uint64 = 30_000
 
 // Proving fee. Every deposit and withdrawal needs an L1 header proven on Magi,
 // which the operator buys from the Prover Network. ProofFeePrefix + asset holds
@@ -507,6 +511,14 @@ const TheftSubPrefix = "ths" + DirPathDelimiter
 // TheftCodePrefix+<gen> = the hash of the code reported at its address.
 const TheftCodePrefix = "thc" + DirPathDelimiter
 const TheftSubListKey = "thsl"
+
+// The vault's backup (vault_backup.go): the contract for the owner's backup wallet,
+// the contract each generation's key signed for, the L1 height it was proven at.
+const (
+	VaultBackupKey          = "vbc"
+	VaultBackupPrefix       = "vba" + DirPathDelimiter
+	VaultBackupProvenPrefix = "vbp" + DirPathDelimiter
+)
 
 // C2 custody proof (the THORChain solvency check for the EVM bridge's ETH):
 //   - SolvencyHaltKey: set (to the proof's block height) when the proven ETH of

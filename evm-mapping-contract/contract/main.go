@@ -345,6 +345,39 @@ func migrateVault(input *string) *string {
 	return &out
 }
 
+// attachBackup: the new vault's key signs for the backup contract. Not pause-gated, as
+// createKey and activateKey: no money is at its address.
+//
+//go:wasmexport attachBackup
+func attachBackup(_ *string) *string {
+	checkOperator()
+	out, err := mapping.HandleAttachBackup(chainId())
+	if err != nil {
+		ce.CustomAbort(err)
+	}
+	return &out
+}
+
+// clearVaultBackup: the next new vault gets no backup (owner).
+//
+//go:wasmexport clearVaultBackup
+func clearVaultBackup(_ *string) *string {
+	checkOwner()
+	mapping.ClearVaultBackup()
+	return nil
+}
+
+//go:wasmexport confirmBackup
+func confirmBackup(input *string) *string {
+	var p mapping.AccountProof
+	unmarshalParams(input, &p)
+	out, err := mapping.HandleConfirmBackup(&p)
+	if err != nil {
+		ce.CustomAbort(err)
+	}
+	return &out
+}
+
 //go:wasmexport confirmSweep
 func confirmSweep(input *string) *string {
 	var req mapping.ConfirmSweepRequest
@@ -1076,6 +1109,17 @@ func dispatchAdmin(action string, payload []byte) {
 		// the same Ethereum chain and stores any older block on demand
 		// (attestHeaders, submitHeaders).
 		sdk.StateSetObject(constants.VerifierContractIdKey, p.ContractId)
+
+	case "setVaultBackup":
+		var p struct {
+			Wallet string `json:"wallet"`
+		}
+		if err := json.Unmarshal(payload, &p); err != nil {
+			ce.CustomAbort(ce.NewContractError(ce.ErrInput, "setVaultBackup: bad payload"))
+		}
+		if err := mapping.SetVaultBackup(p.Wallet); err != nil {
+			ce.CustomAbort(err)
+		}
 
 	case "createKey":
 		// Kept for the timelocked path; the direct createKey export is the same

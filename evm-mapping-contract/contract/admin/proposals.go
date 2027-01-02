@@ -71,7 +71,7 @@ const (
 // Action class enumeration (string actions are matched against this set).
 //
 // Per W4 §D-C-8 17-handler migration table:
-//   Long (400K):                     setVerifierContract (fund-affecting), createKey
+//   Long (400K):                     setVerifierContract, setVaultBackup (fund-affecting), createKey
 //                                    (I-14: createKey mints a pending key and moves no funds; the owner's
 //                                    direct createKey export is immediate, as BTC's owner-only createKey;
 //                                    this timelocked route is the optional slow path)
@@ -90,7 +90,7 @@ const (
 // setChainId / adminMint are DROPPED (CRIT #6 / CRIT #9 v10).
 func TimelockFor(action string) (uint64, error) {
 	switch action {
-	case "setVerifierContract", "createKey":
+	case "setVerifierContract", "createKey", "setVaultBackup":
 		return TimelockLong, nil
 	case "replaceWithdrawal", "clearNonce":
 		return TimelockTactical, nil
@@ -177,6 +177,7 @@ func emit(pp *PendingProposal, actor string) {
 		"actor":        actor,
 		"proposalId":   strconv.FormatUint(pp.ProposalId, 10),
 		"payloadHash":  hashHex,
+		"payload":      string(pp.Payload), // indexers rebuild the settings from it
 		"queueHeight":  strconv.FormatUint(pp.QueueHeight, 10),
 		"execHeight":   strconv.FormatUint(pp.ExecHeight, 10),
 		"status":       strconv.FormatUint(uint64(pp.Status), 10),

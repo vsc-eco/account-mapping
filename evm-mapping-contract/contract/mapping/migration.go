@@ -536,7 +536,7 @@ func planETHSweep(gen uint32, from [20]byte, p *AccountProof, keep *big.Int, hea
 		return nil, nil, ce.NewContractError(ce.ErrInput, "the balance proof is at L1 nonce "+strconv.FormatUint(provenNonce, 10)+
 			", the generation's next sweep is nonce "+strconv.FormatUint(nonce, 10)+": prove a block after its last sweep mined")
 	}
-	gas := defaultETHGasLimit()
+	gas := max(defaultETHGasLimit(), constants.MinETHSweepGas)
 	feeCap, cost, err := safeGasFee(gas, header.BaseFeePerGas, 2, sweepTipCap)
 	if err != nil {
 		return nil, nil, err
@@ -595,7 +595,7 @@ func buildETHSweep(chainId uint64, gen uint32, nonce uint64, successor [20]byte,
 	}
 	sdk.StateSetObject(constants.ETHSweptPrefix+strconv.FormatUint(uint64(gen), 10), strconv.FormatUint(proofBlock, 10))
 	sdk.TssSignKey(VaultKeyName(gen), ComputeSighash(unsigned))
-	sdk.Log("sweep|g=" + strconv.FormatUint(uint64(gen), 10) + "|n=" + strconv.FormatUint(nonce, 10) + "|a=eth|v=" + e.value.String() + "|to=" + r.To)
+	sdk.Log("sweep|g=" + strconv.FormatUint(uint64(gen), 10) + "|n=" + strconv.FormatUint(nonce, 10) + "|a=eth|v=" + e.value.String() + "|to=" + r.To + "|pb=" + strconv.FormatUint(proofBlock, 10))
 	return "sweep " + sweepKey(gen, nonce) + " eth " + e.value.String()
 }
 
