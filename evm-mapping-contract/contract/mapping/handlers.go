@@ -2575,12 +2575,13 @@ func HandleRollWithdrawal(nonce uint64, vaultAddress [20]byte, chainId uint64) e
 	if err != nil {
 		return err
 	}
-	gasTipCap, gasFeeCap, feeErr := resignFees(ps, constants.ETHTransferGas, header.BaseFeePerGas)
+	gas := rollGas(ps)
+	gasTipCap, gasFeeCap, feeErr := resignFees(ps, gas, header.BaseFeePerGas)
 	if feeErr != nil {
 		return ce.NewContractError(ce.ErrArithmetic, "gas fee cap overflow", "rollWithdrawal")
 	}
-	unsigned := BuildETHWithdrawalTx(chainId, confirmedNonce, gasTipCap, gasFeeCap, snapshottedVault, big.NewInt(0))
-	if err := chargeResignGas(ps, constants.ETHTransferGas, gasFeeCap); err != nil {
+	unsigned := BuildETHWithdrawalTxGas(chainId, confirmedNonce, gasTipCap, gasFeeCap, snapshottedVault, big.NewInt(0), gas)
+	if err := chargeResignGas(ps, gas, gasFeeCap); err != nil {
 		return err
 	}
 	sdk.TssSignKey(spendKeyName(ps), ComputeSighash(unsigned))
@@ -2933,7 +2934,8 @@ func withdrawalContentMismatch(ps *PendingSpend, parsedTx *ParsedTx, psTo [20]by
 // whole as spent: refunded to no one when the roll cost less (the common case,
 // the unused part sat in the vault outside Active), and never reconciled when
 // it cost more. A roll is a 0-value transfer from the vault to itself with no
-// calldata, so its gas is exactly ETHTransferGas, at the price the verified
+// calldata, so its gas is exactly ETHTransferGas (rollGas counts a vault with a
+// backup's code at its limit, never less than it used), at the price the verified
 // header and the signed fee fields give (effectiveGasPrice). It is settled like
 // any mined withdrawal (settleWithdrawalGas: the withdrawer, then the reserve
 // for what it fronted, gets the unused part back; the generation books it). The
@@ -2944,9 +2946,18 @@ func settleRollGas(ps *PendingSpend, parsedTx *ParsedTx, baseFee uint64) {
 	if price != 0 && ps.GasCost != nil && ps.GasCost.Sign() > 0 {
 		userGas, tokenGasFee := spendGasShares(ps)
 		settleWithdrawalGas(&gasSettle{Nonce: ps.Nonce, RefundTo: ps.refundAccount(), Asset: ps.Asset, Vault: ps.VaultAtQueue,
-			GasCost: ps.GasCost, UserGas: userGas, TokenGasFee: tokenGasFee, Price: price}, constants.ETHTransferGas)
+			GasCost: ps.GasCost, UserGas: userGas, TokenGasFee: tokenGasFee, Price: price}, rollGas(ps))
 	}
 	clearSpendGasShares(ps.Nonce)
+}
+
+// rollGas is the gas of ps's roll: a transfer to the vault itself, which costs a little
+// more where the vault carries its backup's code.
+func rollGas(ps *PendingSpend) uint64 {
+	if g, ok := SpendGen(ps); ok && firstNonce(g.Generation) > 0 {
+		return constants.MinETHSweepGas
+	}
+	return constants.ETHTransferGas
 }
 
 // settleDroppedGas settles a reverted withdrawal's real gas when a drop path

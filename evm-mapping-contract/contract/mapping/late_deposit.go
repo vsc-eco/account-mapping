@@ -66,7 +66,8 @@ func (t *depositTargetSet) holdLate(req *VerificationRequest, txHash [32]byte, i
 	MarkObserved(req.BlockHeight, txHash, index)
 	sdk.StateSetObject(observedEntryKey(req.BlockHeight, txHash, index), "h"+strconv.FormatUint(mark, 10))
 	sdk.Log("maphold|f=" + crypto.AddressToHex(sender) + "|a=" + amount.String() + "|as=" + strings.ToLower(asset) +
-		"|bn=" + strconv.FormatUint(req.BlockHeight, 10) + "|ti=" + strconv.FormatUint(uint64(req.TxIndex), 10))
+		"|bn=" + strconv.FormatUint(req.BlockHeight, 10) + "|ti=" + strconv.FormatUint(uint64(req.TxIndex), 10) +
+		"|i=" + strconv.FormatUint(uint64(index), 10) + "|g=" + strconv.FormatUint(uint64(gen), 10) + "|m=" + strconv.FormatUint(mark, 10))
 	return true
 }
 
